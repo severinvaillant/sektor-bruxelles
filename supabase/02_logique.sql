@@ -1,0 +1,771 @@
+-- SEKTOR : règles du jeu, entièrement côté serveur.
+
+create or replace function sk.dist(a double precision,b double precision,c double precision,d double precision)
+returns double precision language sql immutable set search_path='' as $$
+  select sqrt(power((c-a)*111195.0,2)+power((d-b)*111195.0*cos(radians((a+c)/2)),2)) $$;
+
+create or replace function sk.ev(g uuid, t int, k text, m text, gmonly boolean default false)
+returns void language sql set search_path='' as $$
+  insert into sk.events(game,team,kind,msg,gm) values(g,t,k,m,gmonly) $$;
+
+create or replace function sk.stat(t int, k text, n numeric default 1)
+returns void language sql set search_path='' as $$
+  update sk.teams set stats = jsonb_set(stats,array[k],to_jsonb(coalesce((stats->>k)::numeric,0)+n)) where id=t $$;
+
+create or replace function sk.gain(t int, pts numeric, cr numeric)
+returns void language sql set search_path='' as $$
+  update sk.teams set score=greatest(0,score+pts), credits=greatest(0,credits+cr) where id=t $$;
+
+-- « Les Géants » → « aux Géants », « des Géants », « les Géants »
+create or replace function sk.aux(n text) returns text language sql immutable set search_path='' as $$ select case when n like 'Les %' then 'aux '||substr(n,5) else 'à '||n end $$;
+create or replace function sk.des(n text) returns text language sql immutable set search_path='' as $$ select case when n like 'Les %' then 'des '||substr(n,5) else 'de '||n end $$;
+create or replace function sk.les(n text) returns text language sql immutable set search_path='' as $$ select case when n like 'Les %' then 'les '||substr(n,5) else n end $$;
+
+create or replace function sk.item_name(k text) returns text language sql immutable set search_path='' as $$
+  select case k when 'sonar' then 'Sonar' when 'brouilleur' then 'Brouilleur' when 'mine' then 'Mine'
+   when 'bouclier' then 'Bouclier' when 'torpille' then 'Torpille' when 'fumigene' then 'Fumigène'
+   when 'trousse' then 'Trousse de secours' else k end $$;
+
+create or replace function sk.price(k text) returns int language sql immutable set search_path='' as $$
+  select case k when 'sonar' then 40 when 'brouilleur' then 40 when 'mine' then 60 when 'bouclier' then 70
+   when 'torpille' then 110 when 'fumigene' then 50 when 'trousse' then 35 end $$;
+
+-- L'équipe a-t-elle au moins un joueur (position récente) à moins de r mètres ?
+create or replace function sk.near(t int, la double precision, ln double precision, r double precision)
+returns boolean language sql stable set search_path='' as $$
+  select exists(select 1 from sk.players p where p.team=t and p.pos_at>now()-interval '100 seconds'
+    and sk.dist(p.lat,p.lng,la,ln) <= r + least(coalesce(p.acc,20),50)) $$;
+
+create or replace function sk.team_gap(a int, b int) returns double precision language sql stable set search_path='' as $$
+  select min(sk.dist(p.lat,p.lng,q.lat,q.lng)) from sk.players p, sk.players q
+   where p.team=a and q.team=b and p.pos_at>now()-interval '75 seconds' and q.pos_at>now()-interval '75 seconds' $$;
+
+create or replace function sk.cd(g uuid, k text) returns timestamptz language sql stable set search_path='' as $$
+  select until from sk.cooldowns where game=g and key=k and until>now() $$;
+create or replace function sk.set_cd(g uuid, k text, secs int) returns void language sql set search_path='' as $$
+  insert into sk.cooldowns values(g,k,now()+make_interval(secs=>secs))
+  on conflict(game,key) do update set until=excluded.until $$;
+
+create or replace function sk.is_active(g sk.games, s sk.sectors) returns boolean language sql immutable set search_path='' as $$
+  select case when g.phase in (1,2) then true when g.phase=3 then s.inner_zone else false end $$;
+
+create or replace function sk.set_owner(g uuid, s text, t int, l int) returns void language plpgsql set search_path='' as $$
+begin
+  update sk.holdings set team=case when l<=0 then null else t end, level=greatest(l,0),
+    shield_until=case when team is distinct from t then null else shield_until end,
+    mine_team=case when team is distinct from t then null else mine_team end
+  where game=g and sector=s;
+  insert into sk.captures(game,sector,team,level) values(g,s,case when l<=0 then null else t end,greatest(l,0));
+end $$;
+
+-- ── Objectifs secrets ───────────────────────────────────────────────
+create or replace function sk.objective(k text) returns jsonb language sql immutable set search_path='' as $$
+  select case k
+   when 'hauteurs' then '{"nom":"Les Hauteurs","txt":"Au début de l''assaut, tenir au moins 3 de ces 5 lieux : Cathédrale, Parc, Place Royale, Mont des Arts, Sablon.","s":["cathedrale","parc","royale","mont-des-arts","sablon"]}'::jsonb
+   when 'ventre' then '{"nom":"Le Ventre de Bruxelles","txt":"Au début de l''assaut, tenir au moins 3 de ces 5 lieux : Grand-Place, Bourse, Saint-Géry, Manneken, Galeries.","s":["grand-place","bourse","saint-gery","manneken","galeries"]}'::jsonb
+   when 'secrets' then '{"nom":"Les Coins secrets","txt":"Au début de l''assaut, tenir au moins 3 de ces 5 lieux : Béguinage, Martyrs, Centre BD, Chapelle, Jeu de Balle.","s":["beguinage","martyrs","bd","chapelle","jeu-de-balle"]}'::jsonb
+   else '{}'::jsonb end $$;
+
+-- ── Phases ──────────────────────────────────────────────────────────
+create or replace function sk.enter_phase(g uuid, p int) returns void language plpgsql set search_path='' as $$
+declare t record; ok boolean; o jsonb;
+begin
+  update sk.games set phase=p, phase_left=plan[p+1]*60, hide_scores=(p>=3) where id=g;
+  if p=0 then perform sk.ev(g,null,'phase','Déploiement : rejoignez votre QG. Rien n''est encore capturable, mais les fiches de visite se débloquent déjà.');
+  elsif p=1 then perform sk.ev(g,null,'phase','Acte I, la Conquête : les secteurs neutres sont à prendre. Les duels sont ouverts.');
+  elsif p=2 then perform sk.ev(g,null,'phase','Acte II, la Guerre : les secteurs ennemis sont attaquables et les torpilles sont armées.');
+  elsif p=3 then perform sk.ev(g,null,'phase','Acte III, la Tempête : seuls les secteurs du cœur comptent, à revenu double. Les scores sont masqués.');
+  elsif p=4 then
+    for t in select * from sk.teams where game=g loop
+      o := sk.objective(t.objective);
+      select count(*)>=3 into ok from sk.holdings h where h.game=g and h.team=t.id and h.sector in (select jsonb_array_elements_text(o->'s'));
+      update sk.teams set objective_done=ok, ko_until=null where id=t.id;
+      if ok then perform sk.gain(t.id,200,0); perform sk.ev(g,t.id,'bonus','Objectif secret rempli : '||(o->>'nom')||' (+200). Chut, les autres ne le savent pas.');
+      else perform sk.ev(g,t.id,'info','Objectif secret manqué : '||(o->>'nom')||'.'); end if;
+    end loop;
+    perform sk.ev(g,null,'phase','Assaut final : tout le monde au Mont des Arts. Le maître du jeu lance la bataille quand les trois équipes sont là.');
+  end if;
+end $$;
+
+-- ── Duels ───────────────────────────────────────────────────────────
+-- Coups : R recharger, S bouclier, F tirer (1 munition), B bazooka (3 munitions, traverse le bouclier), G fantôme (offre 1 munition)
+create or replace function sk.duel_create(g uuid, k text, ts int[], sec text) returns int language plpgsql set search_path='' as $$
+declare s jsonb:='{}'; t int; hp int; r int;
+begin
+  foreach t in array ts loop
+    hp := 3;
+    if k='final' then select least(7,4+count(*)/2)::int into hp from sk.holdings h join sk.sectors x on x.id=h.sector where h.game=g and h.team=t and x.inner_zone; end if;
+    s := s || jsonb_build_object(t::text, jsonb_build_object('hp',hp,'max',hp,'ammo',0,'sh',0));
+  end loop;
+  insert into sk.duels(game,kind,teams,st,deadline,sector) values(g,k,ts,s,now()+interval '25 seconds',sec) returning id into r;
+  return r;
+end $$;
+
+create or replace function sk.duel_end(d sk.duels, w int) returns void language plpgsql set search_path='' as $$
+declare l int; loot numeric; pts int; wn text; ln text; h record; lead int; rk int[];
+begin
+  select name into wn from sk.teams where id=w;
+  if d.kind='final' then
+    rk := d.ranking || w; -- du premier éliminé au vainqueur
+    update sk.duels set status='done', winner=w, ranking=rk, done_at=now() where id=d.id;
+    perform sk.gain(w,300,0); perform sk.stat(w,'finale');
+    if array_length(rk,1)>=2 then perform sk.gain(rk[array_length(rk,1)-1],120,0); end if;
+    perform sk.ev(d.game,null,'duel',wn||' remportent l''assaut final (+300) !');
+    return;
+  end if;
+  l := case when d.teams[1]=w then d.teams[2] else d.teams[1] end;
+  select name into ln from sk.teams where id=l;
+  select id into lead from sk.teams where game=d.game order by score desc limit 1;
+  select least(credits, greatest(10,credits*0.25)) into loot from sk.teams where id=l;
+  pts := case when (select bounty from sk.teams where id=l) then 120 when lead=l then 90 else 60 end;
+  update sk.duels set status='done', winner=w, done_at=now() where id=d.id;
+  perform sk.gain(w,pts,loot); perform sk.gain(l,0,-loot);
+  update sk.teams set ko_until=now()+interval '5 minutes', bounty=false where id=l;
+  perform sk.stat(w,'duels'); perform sk.stat(l,'defaites');
+  perform sk.set_cd(d.game,'duel:'||least(w,l)||':'||greatest(w,l),480);
+  perform sk.ev(d.game,null,'duel',wn||' battent '||sk.les(ln)||' en duel : +'||pts||' points, '||round(loot)||' crédits volés. '||ln||' sont K.-O. pour 5 minutes.');
+  if d.sector is not null then
+    select h2.* into h from sk.holdings h2 join sk.sectors s on s.id=h2.sector where h2.game=d.game and h2.sector=d.sector and h2.team=l and s.hq_idx is null;
+    if found then
+      perform sk.set_owner(d.game,d.sector,l,h.level-1);
+      perform sk.ev(d.game,null,'info','Garnison affaiblie : '||(select name from sk.sectors where id=d.sector)||' perd un niveau.');
+    end if;
+  end if;
+end $$;
+
+create or replace function sk.duel_resolve(did int) returns void language plpgsql set search_path='' as $$
+declare d sk.duels; t int; u int; m text; tg int; s jsonb; dmg jsonb:='{}'; mv jsonb:='{}'; alive int[]:='{}'; left_ int[]:='{}'; dead int[]:='{}'; n int; best int; w int;
+begin
+  select * into d from sk.duels where id=did for update;
+  if d.status<>'live' then return; end if;
+  s := d.st;
+  foreach t in array d.teams loop if (s->t::text->>'hp')::int>0 then alive := alive||t; end if; dmg := dmg||jsonb_build_object(t::text,0); end loop;
+  -- coups effectifs
+  foreach t in array d.teams loop
+    m := coalesce(d.moves->t::text->>'m', case when t=any(alive) then 'R' else '-' end);
+    tg := (d.moves->t::text->>'t')::int;
+    if t=any(alive) then
+      if m not in ('R','S','F','B') then m:='R'; end if;
+      if m='F' and (s->t::text->>'ammo')::int<1 then m:='R'; end if;
+      if m='B' and (s->t::text->>'ammo')::int<3 then m:='R'; end if;
+      if m='S' and (s->t::text->>'sh')::int>=2 then m:='R'; end if;
+      if m in ('F','B') and (tg is null or tg=t or not tg=any(alive)) then
+        select x into tg from unnest(alive) x where x<>t order by random() limit 1; end if;
+    else
+      if m<>'G' or d.round%2=1 then m:='-'; end if;
+      if m='G' and (tg is null or not tg=any(alive)) then m:='-'; end if;
+    end if;
+    if m not in ('F','B','G') then tg:=null; end if;
+    mv := mv||jsonb_build_object(t::text,jsonb_build_object('m',m,'t',tg));
+  end loop;
+  -- dégâts simultanés
+  foreach t in array alive loop
+    m := mv->t::text->>'m'; tg := (mv->t::text->>'t')::int;
+    if m='F' and (mv->tg::text->>'m')<>'S' then dmg := jsonb_set(dmg,array[tg::text],to_jsonb((dmg->>tg::text)::int+1)); end if;
+    if m='B' then dmg := jsonb_set(dmg,array[tg::text],to_jsonb((dmg->>tg::text)::int+2)); end if;
+  end loop;
+  foreach t in array d.teams loop
+    m := mv->t::text->>'m';
+    if m='R' then s := jsonb_set(s,array[t::text,'ammo'],to_jsonb(least(5,(s->t::text->>'ammo')::int+1)));
+    elsif m='F' then s := jsonb_set(s,array[t::text,'ammo'],to_jsonb((s->t::text->>'ammo')::int-1));
+    elsif m='B' then s := jsonb_set(s,array[t::text,'ammo'],to_jsonb((s->t::text->>'ammo')::int-3));
+    elsif m='G' then u := (mv->t::text->>'t')::int; s := jsonb_set(s,array[u::text,'ammo'],to_jsonb(least(5,(s->u::text->>'ammo')::int+1))); end if;
+    s := jsonb_set(s,array[t::text,'sh'],to_jsonb(case when m='S' then (s->t::text->>'sh')::int+1 else 0 end));
+    s := jsonb_set(s,array[t::text,'hp'],to_jsonb(greatest(0,(s->t::text->>'hp')::int-(dmg->>t::text)::int)));
+  end loop;
+  foreach t in array alive loop if (s->t::text->>'hp')::int>0 then left_:=left_||t; else dead:=dead||t; end if; end loop;
+  n := coalesce(array_length(left_,1),0);
+  -- élimination simultanée totale : on rejoue la manche à 1 point de vie
+  if n=0 then foreach t in array dead loop s := jsonb_set(jsonb_set(s,array[t::text,'hp'],'1'),array[t::text,'ammo'],'0'); end loop; left_:=dead; dead:='{}'; n:=array_length(left_,1); end if;
+  d.log := d.log||jsonb_build_array(jsonb_build_object('r',d.round,'mv',mv,'dmg',dmg,'st',s));
+  d.ranking := d.ranking||dead;
+  update sk.duels set st=s, log=d.log, ranking=d.ranking, round=round+1, moves='{}', deadline=now()+interval '12 seconds' where id=did;
+  if n=1 then perform sk.duel_end(d,left_[1]);
+  elsif d.round>=(case when d.kind='final' then 30 else 16 end) then
+    -- limite de manches : le plus de vie, puis le plus de munitions, puis le sort
+    select x into w from unnest(left_) x order by (s->x::text->>'hp')::int desc,(s->x::text->>'ammo')::int desc,random() limit 1;
+    select d.ranking||array_agg(x order by (s->x::text->>'hp')::int,(s->x::text->>'ammo')::int) into d.ranking from unnest(left_) x where x<>w;
+    perform sk.duel_end(d,w);
+  end if;
+end $$;
+
+-- ── Battement de cœur du jeu : appelé à chaque synchronisation ──────
+create or replace function sk.tick(gid uuid) returns void language plpgsql set search_path='' as $$
+declare g sk.games; dt double precision; mult double precision; s record; d record;
+begin
+  select * into g from sk.games where id=gid for update;
+  if g.status='live' then
+    dt := extract(epoch from now()-g.last_tick);
+    if dt>0 then
+      if g.phase between 1 and 3 then
+        mult := case when g.phase=3 then 2 else 1 end * case when g.double_until>now() then 2 else 1 end;
+        update sk.teams t set score=score+x.v*dt/60*mult, credits=credits+x.c*dt/60
+        from (select zh.team, sum(zh.level)::float v, count(*)*0.4 c from sk.holdings zh join sk.sectors zs on zs.id=zh.sector
+              where zh.game=gid and zh.team is not null and sk.is_active(g,zs) group by zh.team) x where t.id=x.team;
+        if g.autopilot and g.clock+dt>=g.next_drop then
+          select * into s from sk.sectors where hq_idx is null and (g.phase<3 or inner_zone) order by random() limit 1;
+          insert into sk.drops(game,lat,lng,label,reward,expires_at) values(gid,s.lat+(random()-0.5)*0.0009,s.lng+(random()-0.5)*0.0014,'Caisse de ravitaillement',
+            (array['{"credits":60}','{"credits":30,"item":"sonar"}','{"credits":20,"item":"mine"}','{"item":"torpille"}','{"credits":30,"item":"fumigene"}'])[1+floor(random()*5)::int]::jsonb, now()+interval '15 minutes');
+          perform sk.ev(gid,null,'drop','Ravitaillement largué près de '||s.name||'. Premier arrivé, premier servi (15 min).');
+          update sk.games set next_drop=clock+1200 where id=gid;
+        end if;
+      end if;
+      update sk.games set clock=clock+dt, phase_left=greatest(0,phase_left-dt) where id=gid;
+      if g.phase_left-dt<=0 and g.phase<4 then perform sk.enter_phase(gid,g.phase+1); end if;
+    end if;
+  end if;
+  update sk.games set last_tick=now() where id=gid;
+  for d in select id,teams,moves,st,deadline from sk.duels where game=gid and status='live' loop
+    if d.deadline<now() then perform sk.duel_resolve(d.id); end if;
+  end loop;
+end $$;
+
+-- ── Parties ─────────────────────────────────────────────────────────
+create or replace function sk.code(n int) returns text language sql volatile set search_path='' as $$
+  select string_agg(substr('ABCDEFGHJKMNPQRSTUVWXYZ23456789',1+floor(random()*31)::int,1),'') from generate_series(1,n) $$;
+
+create or replace function sk.reset_game(gid uuid) returns void language plpgsql set search_path='' as $$
+declare o text[]; t record; i int:=1;
+begin
+  delete from sk.missions where game=gid; delete from sk.photos where game=gid; delete from sk.visits where game=gid;
+  delete from sk.events where game=gid; delete from sk.drops where game=gid; delete from sk.duels where game=gid;
+  delete from sk.cooldowns where game=gid; delete from sk.challenges where game=gid; delete from sk.chat where game=gid;
+  delete from sk.tracks where game=gid; delete from sk.captures where game=gid; delete from sk.holdings where game=gid;
+  insert into sk.holdings(game,sector,team,level) select gid,s.id,t2.id,case when t2.id is null then 0 else 1 end
+    from sk.sectors s left join sk.teams t2 on t2.game=gid and t2.hq=s.id;
+  select array_agg(x order by random()) into o from unnest(array['hauteurs','ventre','secrets']) x;
+  for t in select * from sk.teams where game=gid order by idx loop
+    update sk.teams set score=0,credits=60,inv='{"fumigene":1}',ko_until=null,jam_until=null,sonar_until=null,objective=o[i],
+      objective_done=null,bounty=false,riddle=null,intel_at=null,stats='{}' where id=t.id; i:=i+1;
+  end loop;
+  update sk.games set status='lobby',phase=0,phase_left=plan[1]*60,clock=0,last_tick=now(),started_at=null,ended_at=null,
+    next_drop=1500,double_until=null,hide_scores=false where id=gid;
+end $$;
+
+create or replace function sk.new_game() returns jsonb language plpgsql set search_path='' as $$
+declare gid uuid; r jsonb;
+begin
+  insert into sk.games default values returning id into gid;
+  insert into sk.teams(game,idx,name,color,shape,code,hq) values
+   (gid,0,'Les Zinnekes','#E03A2F','triangle','Z'||sk.code(5),'sainte-catherine'),
+   (gid,1,'Les Iris','#F2B400','cercle','I'||sk.code(5),'congres'),
+   (gid,2,'Les Géants','#0A9B6B','carre','G'||sk.code(5),'poelaert');
+  insert into sk.players(game,role,name,token) values(gid,'gm','Maître du jeu',replace(gen_random_uuid()::text||gen_random_uuid()::text,'-',''));
+  perform sk.reset_game(gid);
+  select jsonb_build_object('gm',(select token from sk.players where game=gid and role='gm'),
+    'codes',(select jsonb_object_agg(name,code) from sk.teams where game=gid)) into r;
+  return r;
+end $$;
+
+-- ── Renseignements de l'informateur ─────────────────────────────────
+create or replace function sk.make_intel(t int) returns text language plpgsql set search_path='' as $$
+declare g uuid; o text[]:='{}'; x record;
+begin
+  select game into g from sk.teams where id=t;
+  for x in select s.name s,e.name e from sk.holdings h join sk.sectors s on s.id=h.sector join sk.teams e on e.id=h.mine_team where h.game=g and h.mine_team<>t loop
+    o := o||(x.e||' ont posé une mine : '||x.s||'.'); end loop;
+  for x in select e.name e, sk.objective(e.objective) ob, round(e.credits) c, e.inv from sk.teams e where e.game=g and e.id<>t loop
+    o := o||(x.e||' visent en secret « '||(x.ob->>'nom')||' ». '||(x.ob->>'txt'));
+    o := o||(x.e||' ont '||x.c||' crédits'||coalesce(' et dans leur sac : '||nullif((select string_agg(sk.item_name(key),', ') from jsonb_each_text(x.inv) where value::int>0),''),' et un sac vide')||'.');
+  end loop;
+  return o[1+floor(random()*array_length(o,1))::int];
+end $$;
+
+create or replace function sk.informer_local(t sk.teams, m text) returns text language plpgsql set search_path='' as $$
+declare r sk.riddles; ok boolean; i text; n text;
+begin
+  if t.intel_at>now()-interval '20 minutes' then
+    return 'Doucement, fieu. Je t''ai déjà donné quelque chose. Reviens dans '||ceil(extract(epoch from t.intel_at+interval '20 minutes'-now())/60)||' minutes, les murs ont des oreilles.';
+  end if;
+  if t.riddle is null then
+    select * into r from sk.riddles order by random() limit 1;
+    update sk.teams set riddle=r.id where id=t.id;
+    return 'Tu veux un tuyau ? Prouve d''abord que tu connais ma ville. '||r.q;
+  end if;
+  select * into r from sk.riddles where id=t.riddle;
+  n := translate(lower(m),'éèêëàâäîïôöûüùç''’-','eeeeaaaiioouuuc   ');
+  select bool_or(n like '%'||a||'%') into ok from unnest(r.a) a;
+  if ok then
+    i := sk.make_intel(t.id);
+    update sk.teams set riddle=null,intel_at=now() where id=t.id; perform sk.stat(t.id,'tuyaux');
+    return 'Pas mal, on dirait que tu as lu les plaques. Alors écoute : '||i||' Tu ne tiens pas ça de moi.';
+  end if;
+  return (array['Non, peï. Relis tes fiches de visite. ','Raté. Un touriste aurait trouvé, hein. ','Presque… non, en fait pas du tout. '])[1+floor(random()*3)::int]||r.q;
+end $$;
+
+-- ── Missions ────────────────────────────────────────────────────────
+create or replace function sk.boom(g uuid, t int, s text) returns void language plpgsql set search_path='' as $$
+declare o int; begin
+  select mine_team into o from sk.holdings where game=g and sector=s;
+  update sk.holdings set mine_team=null where game=g and sector=s;
+  update sk.teams set ko_until=now()+interval '4 minutes', credits=greatest(0,credits-30) where id=t;
+  perform sk.gain(o,30,15); perform sk.stat(o,'mines');
+  perform sk.ev(g,null,'boom',(select name from sk.teams where id=t)||' sautent sur une mine ('||(select name from sk.sectors where id=s)||') : K.-O. pour 4 minutes.');
+end $$;
+
+create or replace function sk.apply_mission(g uuid, t int, s text) returns text language plpgsql set search_path='' as $$
+declare h sk.holdings; tn text; sn text; old text;
+begin
+  select * into h from sk.holdings where game=g and sector=s for update;
+  select name into tn from sk.teams where id=t; select name into sn from sk.sectors where id=s;
+  if h.team is null then
+    perform sk.set_owner(g,s,t,1); perform sk.gain(t,20,15); perform sk.stat(t,'captures');
+    perform sk.ev(g,null,'capture',tn||' prennent '||sn||'.'); return 'capture';
+  elsif h.team=t then
+    if h.level>=3 then return 'max'; end if;
+    perform sk.set_owner(g,s,t,h.level+1); perform sk.gain(t,15,10); perform sk.stat(t,'renforts');
+    perform sk.ev(g,t,'info',sn||' passe au niveau '||(h.level+1)||'.'); return 'renfort';
+  else
+    if h.shield_until>now() then return 'bouclier'; end if;
+    select name into old from sk.teams where id=h.team;
+    if h.level>1 then
+      perform sk.set_owner(g,s,h.team,h.level-1); perform sk.gain(t,15,10);
+      perform sk.ev(g,null,'info',tn||' ébranlent un secteur '||sk.des(old)||' : '||sn||' tombe au niveau '||(h.level-1)||'.'); return 'ebranle';
+    end if;
+    perform sk.set_owner(g,s,t,1); perform sk.gain(t,45,20); perform sk.stat(t,'vols');
+    perform sk.ev(g,null,'capture',tn||' volent '||sn||' '||sk.aux(old)||' !'); return 'vol';
+  end if;
+end $$;
+
+-- Raison pour laquelle une équipe ne peut pas agir sur un secteur (null si elle peut)
+create or replace function sk.blocked(g sk.games, t sk.teams, sid text) returns text language plpgsql stable set search_path='' as $$
+declare s sk.sectors; h sk.holdings;
+begin
+  select * into s from sk.sectors where id=sid; if not found then return 'Secteur inconnu.'; end if;
+  select * into h from sk.holdings where game=g.id and sector=sid;
+  if g.status<>'live' then return 'La partie n''est pas en cours.'; end if;
+  if g.phase=0 then return 'Les captures ouvrent à l''Acte I.'; end if;
+  if g.phase=4 then return 'Plus de captures : rendez-vous au Mont des Arts.'; end if;
+  if not sk.is_active(g,s) then return 'Secteur pris dans la tempête.'; end if;
+  if t.ko_until>now() then return 'Vous êtes K.-O.'; end if;
+  if exists(select 1 from sk.duels d where d.game=g.id and d.status='live' and t.id=any(d.teams)) then return 'Vous êtes en duel.'; end if;
+  if not sk.near(t.id,s.lat,s.lng,90) then return 'Rapprochez-vous : il faut être à moins de 90 m.'; end if;
+  if s.hq_idx is not null then return case when h.team=t.id then 'Votre QG est déjà imprenable.' else 'Un QG est imprenable.' end; end if;
+  if h.team is not null and h.team<>t.id then
+    if g.phase<2 then return 'Les attaques ouvrent à l''Acte II.'; end if;
+    if h.shield_until>now() then return 'Secteur sous bouclier.'; end if;
+    if sk.near(h.team,s.lat,s.lng,60) and not coalesce((select ko_until>now() from sk.teams where id=h.team),false) then return 'Défenseurs sur place : battez-les en duel d''abord.'; end if;
+  end if;
+  if h.team=t.id and h.level>=3 then return 'Niveau maximum atteint.'; end if;
+  return null;
+end $$;
+
+-- ── API : rejoindre ─────────────────────────────────────────────────
+create or replace function public.sk_join(p_code text, p_name text) returns jsonb language plpgsql security definer set search_path='' as $$
+declare t sk.teams; nm text; tok text; c text;
+begin
+  c := upper(trim(p_code)); nm := left(trim(regexp_replace(coalesce(p_name,''),'[<>]','','g')),20);
+  select * into t from sk.teams where code=c;
+  if not found then perform pg_sleep(0.4); return jsonb_build_object('error','Code d''équipe inconnu.'); end if;
+  if nm='' then return jsonb_build_object('error','Il faut un prénom.'); end if;
+  select token into tok from sk.players where team=t.id and lower(name)=lower(nm);
+  if tok is null then
+    if (select count(*) from sk.players where team=t.id)>=6 then return jsonb_build_object('error','Équipe complète.'); end if;
+    tok := replace(gen_random_uuid()::text||gen_random_uuid()::text,'-','');
+    insert into sk.players(game,team,role,name,token) values(t.game,t.id,'player',nm,tok);
+    perform sk.ev(t.game,null,'info',nm||' rejoint '||sk.les(t.name)||'.');
+  end if;
+  return jsonb_build_object('token',tok,'team',t.name);
+end $$;
+
+create or replace function public.sk_team(p_code text) returns jsonb language plpgsql security definer set search_path='' as $$
+declare t sk.teams; begin
+  select * into t from sk.teams where code=upper(trim(p_code));
+  if not found then perform pg_sleep(0.4); return jsonb_build_object('error','Code d''équipe inconnu.'); end if;
+  return jsonb_build_object('name',t.name,'color',t.color,'shape',t.shape,'players',(select coalesce(jsonb_agg(name),'[]') from sk.players where team=t.id));
+end $$;
+
+-- ── API : synchroniser (position + état) ────────────────────────────
+create or replace function public.sk_sync(p_token text, p_since bigint default 0, p_lat double precision default null, p_lng double precision default null, p_acc double precision default null)
+returns jsonb language plpgsql security definer set search_path='' as $$
+declare me sk.players; g sk.games; t sk.teams; isgm boolean; x record; res jsonb; ended boolean; mx bigint;
+begin
+  select * into me from sk.players where token=p_token;
+  if not found then return jsonb_build_object('error','session'); end if;
+  isgm := me.role='gm';
+  if p_lat between 40 and 60 and p_lng between -10 and 20 then
+    update sk.players set lat=p_lat,lng=p_lng,acc=least(coalesce(p_acc,20),500),pos_at=now(),seen=now() where id=me.id;
+  else update sk.players set seen=now() where id=me.id; end if;
+  perform sk.tick(me.game);
+  select * into g from sk.games where id=me.game;
+  ended := g.status='ended';
+  if not isgm then
+    select * into t from sk.teams where id=me.team;
+    if p_lat is not null and g.status='live' then
+      if not exists(select 1 from sk.tracks where team=t.id and at>now()-interval '25 seconds') then insert into sk.tracks(game,team,lat,lng) values(g.id,t.id,p_lat,p_lng); end if;
+      for x in select s.* from sk.sectors s where sk.dist(p_lat,p_lng,s.lat,s.lng)<=90+least(coalesce(p_acc,20),50) and not exists(select 1 from sk.visits v where v.team=t.id and v.sector=s.id) loop
+        insert into sk.visits(game,team,sector) values(g.id,t.id,x.id) on conflict do nothing;
+        if found then perform sk.gain(t.id,5,3); perform sk.ev(g.id,t.id,'visite','Fiche de visite débloquée : '||x.name||' (+5).'); end if;
+      end loop;
+    end if;
+    select * into t from sk.teams where id=me.team;
+  end if;
+  select coalesce(max(id),0) into mx from sk.events where game=g.id;
+  res := jsonb_build_object('now',extract(epoch from now()),'last',mx,
+    'me',jsonb_build_object('role',me.role,'name',me.name,'team',me.team),
+    'game',jsonb_build_object('status',g.status,'phase',g.phase,'left',round(g.phase_left),'clock',round(g.clock),'plan',to_jsonb(g.plan),
+      'sandbox',g.sandbox,'autopilot',g.autopilot,'double',case when g.double_until>now() then extract(epoch from g.double_until) end,'hidden',g.hide_scores and not ended),
+    'teams',(select jsonb_agg(jsonb_build_object('id',q.id,'name',q.name,'color',q.color,'shape',q.shape,'hq',q.hq,'bounty',q.bounty,
+        'score',case when isgm or ended or not g.hide_scores then round(q.score) end,
+        'n',(select count(*) from sk.holdings h where h.team=q.id),
+        'ko',case when q.ko_until>now() then extract(epoch from q.ko_until) end)
+        || case when isgm or q.id=me.team then jsonb_build_object('credits',floor(q.credits),'inv',q.inv,'obj',sk.objective(q.objective),
+          'obj_done',q.objective_done,'jam',case when q.jam_until>now() then extract(epoch from q.jam_until) end,
+          'sonar',case when q.sonar_until>now() then extract(epoch from q.sonar_until) end) else '{}'::jsonb end
+        || case when isgm then jsonb_build_object('code',q.code) else '{}'::jsonb end order by q.idx) from sk.teams q where q.game=g.id),
+    'sectors',(select jsonb_object_agg(h.sector,jsonb_build_object('t',h.team,'l',h.level,'a',sk.is_active(g,s),
+        'sh',case when h.shield_until>now() then extract(epoch from h.shield_until) end,
+        'm',case when isgm or h.mine_team=me.team then h.mine_team end)) from sk.holdings h join sk.sectors s on s.id=h.sector where h.game=g.id),
+    'pos',(select coalesce(jsonb_agg(jsonb_build_object('n',p.name,'t',p.team,'id',p.id,'lat',p.lat,'lng',p.lng,'age',round(extract(epoch from now()-p.pos_at)))),'[]')
+        from sk.players p left join sk.teams q on q.id=p.team where p.game=g.id and p.id<>me.id and p.pos_at>now()-interval '10 minutes' and not ended
+        and (isgm or p.team=me.team or (t.sonar_until>now() and p.team is not null and not coalesce(q.jam_until>now(),false)))),
+    'drops',(select coalesce(jsonb_agg(jsonb_build_object('id',d.id,'lat',d.lat,'lng',d.lng,'label',d.label,'exp',extract(epoch from d.expires_at))),'[]') from sk.drops d where d.game=g.id and d.claimed_by is null and d.expires_at>now()),
+    'challenge',(select jsonb_build_object('id',c.id,'title',c.title,'txt',c.txt,'pts',c.pts,'until',extract(epoch from c.until)) from sk.challenges c where c.game=g.id and not c.closed order by c.id desc limit 1),
+    'duel',(select jsonb_build_object('id',d.id,'kind',d.kind,'teams',to_jsonb(d.teams),'st',d.st,'round',d.round,'deadline',extract(epoch from d.deadline),'status',d.status,'winner',d.winner,
+        'ready',(select coalesce(jsonb_agg(k),'[]') from jsonb_object_keys(d.moves) k),'mine',d.moves->(me.team::text),'last',d.log->-1,
+        'done',case when d.done_at is not null then extract(epoch from d.done_at) end)
+        from sk.duels d where d.game=g.id and (isgm or d.kind='final' or me.team=any(d.teams)) and (d.status='live' or d.done_at>now()-interval '25 seconds') order by d.id desc limit 1),
+    'events',(select coalesce(jsonb_agg(jsonb_build_object('id',e.id,'k',e.kind,'m',e.msg,'at',extract(epoch from e.at),'own',e.team is not null) order by e.id),'[]')
+        from (select * from sk.events e where e.game=g.id and e.id>p_since and (isgm or (not e.gm and (e.team is null or e.team=me.team))) order by e.id desc limit 40) e));
+  if not isgm then
+    res := res||jsonb_build_object(
+      'visited',(select coalesce(jsonb_agg(sector),'[]') from sk.visits where team=t.id),
+      'used',(select coalesce(jsonb_object_agg(sector,u),'{}') from (select sector,jsonb_build_object('photo',count(*) filter(where kind='photo' and status<>'open'),'quiz',count(*) filter(where kind='quiz' and status<>'open')) u from sk.missions where team=t.id group by sector) z),
+      'cds',(select coalesce(jsonb_object_agg(substr(key,length('hack:'||t.id||':')+1),extract(epoch from until)),'{}') from sk.cooldowns where game=g.id and until>now() and key like 'hack:'||t.id||':%'),
+      'contacts',case when g.status='live' and g.phase between 1 and 3 and t.ko_until is distinct from null and t.ko_until>now() then '[]'::jsonb
+        when g.status='live' and g.phase between 1 and 3 then (select coalesce(jsonb_agg(q.id),'[]') from sk.teams q where q.game=g.id and q.id<>t.id and not coalesce(q.ko_until>now(),false)
+          and sk.cd(g.id,'duel:'||least(q.id,t.id)||':'||greatest(q.id,t.id)) is null and sk.team_gap(q.id,t.id)<=100
+          and not exists(select 1 from sk.duels d where d.game=g.id and d.status='live' and (q.id=any(d.teams) or t.id=any(d.teams)))) else '[]'::jsonb end);
+  else
+    res := res||jsonb_build_object(
+      'players',(select coalesce(jsonb_agg(jsonb_build_object('id',p.id,'n',p.name,'t',p.team,'seen',round(extract(epoch from now()-p.seen)),'age',round(extract(epoch from now()-p.pos_at))) order by p.team,p.id),'[]') from sk.players p where p.game=g.id and p.role<>'gm'),
+      'photos',(select coalesce(jsonb_agg(jsonb_build_object('id',f.id,'t',f.team,'s',f.sector,'n',f.n,'by',f.by_name,'at',extract(epoch from f.at)) order by f.id),'[]') from sk.photos f where f.game=g.id and f.status='pending'));
+  end if;
+  return res;
+end $$;
+
+-- ── API : actions des joueurs ───────────────────────────────────────
+create or replace function public.sk_act(p_token text, p_action text, p jsonb default '{}') returns jsonb language plpgsql security definer set search_path='' as $$
+declare me sk.players; g sk.games; t sk.teams; o sk.teams; s sk.sectors; h sk.holdings; m sk.missions; q sk.quiz; d sk.duels; dr sk.drops; why text; k text; n int; r text; lv int; c int; sid text; al int; ord int[];
+begin
+  select * into me from sk.players where token=p_token and role='player';
+  if not found then return jsonb_build_object('error','session'); end if;
+  perform sk.tick(me.game);
+  select * into g from sk.games where id=me.game; select * into t from sk.teams where id=me.team for update;
+  sid := p->>'sector';
+
+  if p_action='mission_start' then
+    why := sk.blocked(g,t,sid); if why is not null then return jsonb_build_object('error',why); end if;
+    select * into h from sk.holdings where game=g.id and sector=sid;
+    k := p->>'kind';
+    if h.team is not null and h.team<>t.id and k<>'hack' then return jsonb_build_object('error','Pour attaquer, il faut pirater le secteur.'); end if;
+    if h.mine_team is not null and h.mine_team<>t.id then perform sk.boom(g.id,t.id,sid); return jsonb_build_object('boom',true); end if;
+    update sk.missions set status='drop' where team=t.id and status='open' and kind<>'quiz';
+    if k='hack' then
+      if sk.cd(g.id,'hack:'||t.id||':'||sid) is not null then return jsonb_build_object('error','Piratage en recharge sur ce secteur.'); end if;
+      lv := case when h.team is not null and h.team<>t.id then 1+h.level when h.team=t.id then 1+h.level else 1 end;
+      insert into sk.missions(game,team,sector,kind,payload) values(g.id,t.id,sid,'hack',jsonb_build_object('jeu',(array['coffre','simon','fils'])[1+floor(random()*3)::int],'diff',least(lv,4))) returning * into m;
+      return jsonb_build_object('id',m.id,'jeu',m.payload->>'jeu','diff',(m.payload->>'diff')::int);
+    elsif k='quiz' then
+      select * into m from sk.missions where team=t.id and sector=sid and kind='quiz' and status='open' limit 1;
+      if found then select * into q from sk.quiz where sector=sid and quiz.n=m.n;
+      else
+        select * into q from sk.quiz z where z.sector=sid and not exists(select 1 from sk.missions w where w.team=t.id and w.sector=sid and w.kind='quiz' and w.n=z.n) order by random() limit 1;
+        if not found then return jsonb_build_object('error','Plus de question ici.'); end if;
+        select array_agg(i order by random()) into ord from generate_series(0,jsonb_array_length(q.choices)-1) i;
+        insert into sk.missions(game,team,sector,kind,n,payload) values(g.id,t.id,sid,'quiz',q.n,jsonb_build_object('ord',to_jsonb(ord))) returning * into m;
+      end if;
+      return jsonb_build_object('id',m.id,'q',q.q,'c',(select jsonb_agg(q.choices->(i.value::int) order by i.ordinality) from jsonb_array_elements_text(m.payload->'ord') with ordinality i));
+    elsif k='photo' then
+      select count(*) into n from sk.missions where team=t.id and sector=sid and kind='photo' and status<>'open' and status<>'drop';
+      if n>=2 then return jsonb_build_object('error','Les deux photos sont déjà faites ici.'); end if;
+      insert into sk.missions(game,team,sector,kind,n) values(g.id,t.id,sid,'photo',n) returning * into m;
+      return jsonb_build_object('id',m.id,'n',n);
+    end if;
+    return jsonb_build_object('error','Mission inconnue.');
+
+  elsif p_action='mission_finish' then
+    select * into m from sk.missions where id=(p->>'id')::int and team=t.id and status='open' for update;
+    if not found then return jsonb_build_object('error','Mission expirée.'); end if;
+    why := sk.blocked(g,t,m.sector); if why is not null then return jsonb_build_object('error',why); end if;
+    if m.kind='quiz' then
+      select * into q from sk.quiz where sector=m.sector and quiz.n=m.n;
+      if (m.payload->'ord'->>((p->>'answer')::int))::int is distinct from q.answer then
+        update sk.missions set status='fail',done_at=now() where id=m.id; perform sk.stat(t.id,'quiz_rates');
+        return jsonb_build_object('ok',false,'right',q.choices->>q.answer);
+      end if;
+      perform sk.stat(t.id,'quiz');
+    elsif m.kind='hack' then
+      if not coalesce((p->>'win')::boolean,false) then
+        update sk.missions set status='fail',done_at=now() where id=m.id; perform sk.set_cd(g.id,'hack:'||t.id||':'||m.sector,90);
+        return jsonb_build_object('ok',false);
+      end if;
+      if m.at>now()-interval '4 seconds' then return jsonb_build_object('error','Trop rapide pour être honnête.'); end if;
+      perform sk.set_cd(g.id,'hack:'||t.id||':'||m.sector,240); perform sk.stat(t.id,'piratages');
+    elsif m.kind='photo' then
+      if coalesce(length(p->>'data'),0)<1000 or length(p->>'data')>700000 or p->>'data' not like 'data:image/jpeg;base64,%' then return jsonb_build_object('error','Photo illisible, réessayez.'); end if;
+      insert into sk.photos(game,team,sector,mission,by_name,n,data) values(g.id,t.id,m.sector,m.id,me.name,m.n,p->>'data');
+      perform sk.ev(g.id,null,'photo','Photo à juger : '||t.name||', '||(select name from sk.sectors where id=m.sector)||'.',true); perform sk.stat(t.id,'photos');
+    end if;
+    r := sk.apply_mission(g.id,t.id,m.sector);
+    update sk.missions set status='done',done_at=now(),effect=r where id=m.id;
+    return jsonb_build_object('ok',true,'effect',r);
+
+  elsif p_action='buy' then
+    k := p->>'item'; c := sk.price(k);
+    if c is null then return jsonb_build_object('error','Objet inconnu.'); end if;
+    if g.status<>'live' or g.phase=4 then return jsonb_build_object('error','Le marché est fermé.'); end if;
+    if t.credits<c then return jsonb_build_object('error','Pas assez de crédits.'); end if;
+    if coalesce((t.inv->>k)::int,0)>=3 then return jsonb_build_object('error','Trois maximum par objet.'); end if;
+    update sk.teams set credits=credits-c, inv=jsonb_set(inv,array[k],to_jsonb(coalesce((inv->>k)::int,0)+1)) where id=t.id;
+    return jsonb_build_object('ok',true);
+
+  elsif p_action='use' then
+    k := p->>'item';
+    if coalesce((t.inv->>k)::int,0)<1 then return jsonb_build_object('error','Vous n''en avez pas.'); end if;
+    if g.status<>'live' then return jsonb_build_object('error','La partie n''est pas en cours.'); end if;
+    if k<>'trousse' and t.ko_until>now() then return jsonb_build_object('error','Vous êtes K.-O.'); end if;
+    if k in ('mine','bouclier','torpille') then
+      select * into s from sk.sectors where id=sid; select * into h from sk.holdings where game=g.id and sector=sid;
+      if s.id is null then return jsonb_build_object('error','Choisissez un secteur.'); end if;
+      if g.phase not between 1 and 3 then return jsonb_build_object('error','Pas pendant cette phase.'); end if;
+    end if;
+    if k='sonar' then
+      update sk.teams set sonar_until=now()+interval '90 seconds' where id=t.id;
+      for o in select * from sk.teams where game=g.id and id<>t.id loop perform sk.ev(g.id,o.id,'alerte',case when o.jam_until>now() then 'Un sonar vous cherche, votre brouilleur tient bon.' else 'Vous êtes repérés : un sonar ennemi vous suit pendant 90 secondes.' end); end loop;
+    elsif k='brouilleur' then update sk.teams set jam_until=now()+interval '12 minutes' where id=t.id;
+    elsif k='trousse' then
+      if t.ko_until is null or t.ko_until<now() then return jsonb_build_object('error','Vous tenez debout.'); end if;
+      update sk.teams set ko_until=null where id=t.id;
+    elsif k='mine' then
+      if h.team is distinct from t.id or s.hq_idx is not null then return jsonb_build_object('error','Une mine se pose sur un secteur à vous, hors QG.'); end if;
+      if not sk.near(t.id,s.lat,s.lng,90) then return jsonb_build_object('error','Il faut être sur place.'); end if;
+      if h.mine_team is not null then return jsonb_build_object('error','Déjà miné.'); end if;
+      update sk.holdings set mine_team=t.id where game=g.id and sector=sid;
+    elsif k='bouclier' then
+      if h.team is distinct from t.id then return jsonb_build_object('error','Le secteur doit être à vous.'); end if;
+      if not sk.near(t.id,s.lat,s.lng,90) then return jsonb_build_object('error','Il faut être sur place.'); end if;
+      update sk.holdings set shield_until=now()+interval '20 minutes' where game=g.id and sector=sid;
+    elsif k='torpille' then
+      if g.phase<2 then return jsonb_build_object('error','Les torpilles s''arment à l''Acte II.'); end if;
+      if h.team is null or h.team=t.id or s.hq_idx is not null then return jsonb_build_object('error','Visez un secteur ennemi, hors QG.'); end if;
+      if not sk.is_active(g,s) then return jsonb_build_object('error','Secteur pris dans la tempête.'); end if;
+      if h.shield_until>now() then
+        update sk.holdings set shield_until=null where game=g.id and sector=sid;
+        perform sk.ev(g.id,null,'boom','Une torpille '||sk.des(t.name)||' brise un bouclier : '||s.name||'.');
+      else
+        perform sk.set_owner(g.id,sid,h.team,h.level-1);
+        perform sk.ev(g.id,null,'boom','Torpille '||sk.des(t.name)||' sur '||s.name||case when h.level<=1 then ' : le secteur redevient neutre.' else ' : la garnison perd un niveau.' end);
+      end if;
+      perform sk.stat(t.id,'torpilles');
+    elsif k='fumigene' then
+      select * into d from sk.duels where game=g.id and status='live' and kind='duel' and t.id=any(teams) for update;
+      if not found or d.round>2 then return jsonb_build_object('error','Le fumigène s''utilise dans les deux premières manches d''un duel.'); end if;
+      update sk.duels set status='fled',done_at=now() where id=d.id;
+      perform sk.set_cd(g.id,'duel:'||least(d.teams[1],d.teams[2])||':'||greatest(d.teams[1],d.teams[2]),300);
+      perform sk.ev(g.id,null,'duel',t.name||' disparaissent dans un nuage de fumée. Duel annulé.');
+    else return jsonb_build_object('error','Objet inconnu.'); end if;
+    update sk.teams set inv=jsonb_set(inv,array[k],to_jsonb((inv->>k)::int-1)) where id=t.id;
+    return jsonb_build_object('ok',true);
+
+  elsif p_action='gift' then
+    c := (p->>'credits')::int;
+    if c is null or c<5 or c>t.credits then return jsonb_build_object('error','Montant impossible.'); end if;
+    select * into o from sk.teams where id=(p->>'team')::int and game=g.id and id<>t.id; if not found then return jsonb_build_object('error','Équipe inconnue.'); end if;
+    perform sk.gain(t.id,0,-c); perform sk.gain(o.id,0,c);
+    perform sk.ev(g.id,o.id,'bonus',t.name||' vous versent '||c||' crédits.'); perform sk.ev(g.id,t.id,'info','Vous versez '||c||' crédits '||sk.aux(o.name)||'.');
+    perform sk.ev(g.id,null,'info','Pot-de-vin : '||t.name||' → '||o.name||', '||c||' crédits.',true);
+    return jsonb_build_object('ok',true);
+
+  elsif p_action='duel' then
+    n := (p->>'team')::int; select * into o from sk.teams where id=n and game=g.id and id<>t.id;
+    if not found then return jsonb_build_object('error','Équipe inconnue.'); end if;
+    if g.status<>'live' or g.phase not between 1 and 3 then return jsonb_build_object('error','Pas de duel pendant cette phase.'); end if;
+    if t.ko_until>now() or o.ko_until>now() then return jsonb_build_object('error','Une des équipes est K.-O.'); end if;
+    if exists(select 1 from sk.duels where game=g.id and status='live' and (t.id=any(teams) or n=any(teams))) then return jsonb_build_object('error','Un duel est déjà en cours.'); end if;
+    if sk.cd(g.id,'duel:'||least(t.id,n)||':'||greatest(t.id,n)) is not null then return jsonb_build_object('error','Trêve en cours entre vos deux équipes.'); end if;
+    if coalesce(sk.team_gap(t.id,n),9999)>140 then return jsonb_build_object('error','Trop loin : il faut être à portée de vue.'); end if;
+    select x.id into sid from sk.sectors x where sk.near(t.id,x.lat,x.lng,90) order by (select min(sk.dist(pp.lat,pp.lng,x.lat,x.lng)) from sk.players pp where pp.team=t.id and pp.pos_at is not null) limit 1;
+    n := sk.duel_create(g.id,'duel',array[t.id,n],sid);
+    perform sk.ev(g.id,o.id,'alerte',t.name||' vous provoquent en duel !');
+    return jsonb_build_object('ok',true,'id',n);
+
+  elsif p_action='move' then
+    select * into d from sk.duels where id=(p->>'duel')::int and status='live' and t.id=any(teams) for update;
+    if not found then return jsonb_build_object('error','Duel terminé.'); end if;
+    if (p->>'round')::int is distinct from d.round then return jsonb_build_object('error','Manche déjà jouée.'); end if;
+    k := p->>'m'; if k not in ('R','S','F','B','G') then return jsonb_build_object('error','Coup inconnu.'); end if;
+    al := (d.st->t.id::text->>'ammo')::int;
+    if (k='F' and al<1) or (k='B' and al<3) then return jsonb_build_object('error','Pas assez de munitions.'); end if;
+    if k='S' and (d.st->t.id::text->>'sh')::int>=2 then return jsonb_build_object('error','Bouclier en surchauffe : pas trois fois de suite.'); end if;
+    d.moves := d.moves||jsonb_build_object(t.id::text,jsonb_build_object('m',k,'t',(p->>'t')::int));
+    update sk.duels set moves=d.moves where id=d.id;
+    select count(*) into n from unnest(d.teams) z where (d.st->z::text->>'hp')::int>0 and not d.moves ? z::text;
+    if n=0 then perform sk.duel_resolve(d.id); end if;
+    return jsonb_build_object('ok',true);
+
+  elsif p_action='claim' then
+    select * into dr from sk.drops where id=(p->>'id')::int and game=g.id and claimed_by is null and expires_at>now() for update;
+    if not found then return jsonb_build_object('error','Trop tard, la caisse est vide.'); end if;
+    if t.ko_until>now() then return jsonb_build_object('error','Vous êtes K.-O.'); end if;
+    if not sk.near(t.id,dr.lat,dr.lng,45) then return jsonb_build_object('error','Rapprochez-vous de la caisse (45 m).'); end if;
+    update sk.drops set claimed_by=t.id where id=dr.id;
+    perform sk.gain(t.id,coalesce((dr.reward->>'points')::int,0)+10,coalesce((dr.reward->>'credits')::int,0));
+    k := dr.reward->>'item'; if k is not null then update sk.teams set inv=jsonb_set(inv,array[k],to_jsonb(coalesce((inv->>k)::int,0)+1)) where id=t.id; end if;
+    perform sk.stat(t.id,'caisses'); perform sk.ev(g.id,null,'drop',t.name||' récupèrent : '||dr.label||'.');
+    return jsonb_build_object('ok',true,'reward',dr.reward,'item',sk.item_name(k));
+
+  elsif p_action='sos' then
+    if sk.cd(g.id,'sos:'||t.id) is not null then return jsonb_build_object('error','Message déjà envoyé, patientez.'); end if;
+    perform sk.set_cd(g.id,'sos:'||t.id,20);
+    perform sk.ev(g.id,null,'alerte',t.name||' ('||me.name||') : '||left(regexp_replace(coalesce(p->>'msg','besoin d''aide'),'[<>]','','g'),160),true);
+    return jsonb_build_object('ok',true);
+
+  elsif p_action='chat' then
+    if g.status<>'live' then return jsonb_build_object('error','L''informateur dort.'); end if;
+    if (select count(*) from sk.chat where team=t.id and who='me' and at>now()-interval '30 minutes')>=25 then return jsonb_build_object('error','L''informateur en a assez pour l''instant.'); end if;
+    r := left(trim(regexp_replace(coalesce(p->>'msg',''),'[<>]','','g')),240); if r='' then return jsonb_build_object('error','Message vide.'); end if;
+    insert into sk.chat(game,team,who,msg) values(g.id,t.id,'me',r);
+    r := sk.informer_local(t,r); insert into sk.chat(game,team,who,msg) values(g.id,t.id,'bot',r);
+    return jsonb_build_object('ok',true,'reply',r);
+  elsif p_action='chat_log' then
+    return jsonb_build_object('log',(select coalesce(jsonb_agg(jsonb_build_object('w',z.who,'m',z.msg) order by z.id),'[]') from (select * from sk.chat where team=t.id order by id desc limit 30) z));
+  end if;
+  return jsonb_build_object('error','Action inconnue.');
+end $$;
+
+-- ── API : actions du maître du jeu ──────────────────────────────────
+create or replace function public.sk_gm(p_token text, p_action text, p jsonb default '{}') returns jsonb language plpgsql security definer set search_path='' as $$
+declare me sk.players; g sk.games; tid int; tn text; n int; f sk.photos; h sk.holdings; c sk.challenges; ts int[]; txt text; i int;
+begin
+  select * into me from sk.players where token=p_token and role='gm';
+  if not found then return jsonb_build_object('error','session'); end if;
+  perform sk.tick(me.game); select * into g from sk.games where id=me.game;
+  tid := (p->>'team')::int; n := (p->>'n')::int;
+  if tid is not null then select name into tn from sk.teams where id=tid and game=g.id; if tn is null then return jsonb_build_object('error','Équipe inconnue.'); end if; end if;
+  txt := left(regexp_replace(coalesce(p->>'msg',''),'[<>]','','g'),400);
+  case p_action
+  when 'start' then
+    if g.status<>'lobby' then return jsonb_build_object('error','Déjà lancée.'); end if;
+    update sk.games set status='live',started_at=now(),last_tick=now() where id=g.id; perform sk.enter_phase(g.id,0);
+  when 'pause' then update sk.games set status='paused' where id=g.id and status='live'; perform sk.ev(g.id,null,'info','Partie en pause.');
+  when 'resume' then update sk.games set status='live',last_tick=now(),ended_at=null where id=g.id and status in ('paused','ended'); perform sk.ev(g.id,null,'info','La partie reprend.');
+  when 'next' then if g.status<>'live' then return jsonb_build_object('error','La partie n''est pas en cours.'); end if; if g.phase<4 then perform sk.enter_phase(g.id,g.phase+1); end if;
+  when 'time' then update sk.games set phase_left=greatest(0,phase_left+n*60) where id=g.id;
+  when 'plan' then
+    if (select count(*) from jsonb_array_elements(p->'plan') z where (z#>>'{}')::int between 1 and 240)<>5 then return jsonb_build_object('error','Durées invalides.'); end if;
+    update sk.games set plan=(select array_agg((z.value#>>'{}')::int order by z.ordinality) from jsonb_array_elements(p->'plan') with ordinality z) where id=g.id;
+    if g.status='lobby' then update sk.games set phase_left=plan[1]*60 where id=g.id; end if;
+  when 'say' then perform sk.ev(g.id,tid,'mj',txt);
+  when 'drop' then
+    insert into sk.drops(game,lat,lng,label,reward,expires_at) values(g.id,(p->>'lat')::float,(p->>'lng')::float,left(coalesce(nullif(p->>'label',''),'Caisse de ravitaillement'),60),coalesce(p->'reward','{"credits":60}'),now()+make_interval(mins=>coalesce(n,15)));
+    perform sk.ev(g.id,null,'drop','Largage : '||left(coalesce(nullif(p->>'label',''),'caisse de ravitaillement'),60)||'. Regardez la carte !');
+  when 'bounty' then update sk.teams set bounty=(id=tid) where game=g.id; perform sk.ev(g.id,null,'alerte','Prime sur '||sk.les(tn)||' : 120 points pour qui les bat en duel.');
+  when 'credits' then perform sk.gain(tid,0,n); perform sk.ev(g.id,tid,'mj',case when n>=0 then 'Le maître du jeu vous accorde ' else 'Le maître du jeu vous retire ' end||abs(n)||' crédits.');
+  when 'points' then perform sk.gain(tid,n,0); perform sk.ev(g.id,tid,'mj',case when n>=0 then 'Le maître du jeu vous accorde ' else 'Le maître du jeu vous retire ' end||abs(n)||' points.');
+  when 'item' then update sk.teams set inv=jsonb_set(inv,array[p->>'item'],to_jsonb(coalesce((inv->>(p->>'item'))::int,0)+1)) where id=tid and sk.price(p->>'item') is not null; perform sk.ev(g.id,tid,'mj','Le maître du jeu vous offre : '||sk.item_name(p->>'item')||'.');
+  when 'ko' then update sk.teams set ko_until=now()+make_interval(mins=>coalesce(n,3)) where id=tid; perform sk.ev(g.id,null,'alerte',tn||' sont K.-O. sur décision du maître du jeu.');
+  when 'heal' then update sk.teams set ko_until=null where id=tid; perform sk.ev(g.id,tid,'mj','Vous êtes de nouveau debout.');
+  when 'owner' then
+    if exists(select 1 from sk.sectors where id=p->>'sector' and hq_idx is not null) then return jsonb_build_object('error','Un QG ne change pas de mains.'); end if;
+    perform sk.set_owner(g.id,p->>'sector',tid,case when tid is null then 0 else coalesce(n,1) end);
+    perform sk.ev(g.id,null,'mj','Décision du maître du jeu : '||(select name from sk.sectors where id=p->>'sector')||case when tid is null then ' redevient neutre.' else ' revient '||sk.aux(tn)||'.' end);
+  when 'double' then update sk.games set double_until=now()+make_interval(mins=>coalesce(n,10)) where id=g.id; perform sk.ev(g.id,null,'bonus','Heure de pointe : revenus doublés pendant '||coalesce(n,10)||' minutes !');
+  when 'reveal' then update sk.teams set sonar_until=now()+interval '3 minutes', jam_until=null where game=g.id; perform sk.ev(g.id,null,'alerte','Projecteurs allumés : tout le monde voit tout le monde pendant 3 minutes.');
+  when 'duel' then
+    if (p->>'a')::int=(p->>'b')::int or (select count(*) from sk.teams where game=g.id and id in ((p->>'a')::int,(p->>'b')::int))<>2 then return jsonb_build_object('error','Choisissez deux équipes différentes.'); end if;
+    if exists(select 1 from sk.duels where game=g.id and status='live') then return jsonb_build_object('error','Un duel est déjà en cours.'); end if;
+    perform sk.duel_create(g.id,'duel',array[(p->>'a')::int,(p->>'b')::int],null); perform sk.ev(g.id,null,'duel','Le maître du jeu ordonne un duel !');
+  when 'final' then
+    if g.status<>'live' then return jsonb_build_object('error','La partie n''est pas en cours.'); end if;
+    if g.phase<4 then return jsonb_build_object('error','L''assaut se lance pendant la dernière phase.'); end if;
+    if exists(select 1 from sk.duels where game=g.id and (status='live' or (kind='final' and status='done'))) then return jsonb_build_object('error','Bataille déjà en cours ou déjà jouée.'); end if;
+    select array_agg(id order by idx) into ts from sk.teams where game=g.id; perform sk.duel_create(g.id,'final',ts,null); perform sk.ev(g.id,null,'duel','L''assaut final commence !');
+  when 'duel_cancel' then update sk.duels set status='fled',done_at=now() where game=g.id and status='live'; perform sk.ev(g.id,null,'mj','Duel annulé par le maître du jeu.');
+  when 'photo' then
+    select * into f from sk.photos where id=(p->>'id')::int and game=g.id for update; if not found or f.status<>'pending' then return jsonb_build_object('error','Photo déjà jugée.'); end if;
+    if p->>'v'='no' then
+      update sk.photos set status='rejected' where id=f.id; perform sk.gain(f.team,-20,0);
+      select * into h from sk.holdings where game=g.id and sector=f.sector;
+      if h.team=f.team then perform sk.set_owner(g.id,f.sector,f.team,h.level-1); end if;
+      perform sk.ev(g.id,f.team,'alerte','Photo refusée ('||(select name from sk.sectors where id=f.sector)||') : le secteur perd un niveau (−20).');
+    else
+      update sk.photos set status='ok',loved=(p->>'v'='love') where id=f.id;
+      if p->>'v'='love' then perform sk.gain(f.team,30,10); perform sk.stat(f.team,'coups_de_coeur'); perform sk.ev(g.id,null,'bonus','Coup de cœur du maître du jeu pour '||sk.les((select name from sk.teams where id=f.team))||', '||(select name from sk.sectors where id=f.sector)||' (+30).'); end if;
+    end if;
+  when 'challenge' then
+    update sk.challenges set closed=true where game=g.id;
+    insert into sk.challenges(game,title,txt,pts,until) values(g.id,left(p->>'title',60),left(p->>'txt',300),coalesce((p->>'pts')::int,50),now()+make_interval(mins=>coalesce(n,8)));
+    perform sk.ev(g.id,null,'defi','Défi éclair : '||left(p->>'title',60)||' (+'||coalesce((p->>'pts')::int,50)||').');
+  when 'challenge_end' then
+    select * into c from sk.challenges where game=g.id and not closed order by id desc limit 1; if not found then return jsonb_build_object('error','Pas de défi en cours.'); end if;
+    update sk.challenges set closed=true,winner=tid where id=c.id;
+    if tid is not null then perform sk.gain(tid,c.pts,20); perform sk.stat(tid,'defis'); perform sk.ev(g.id,null,'bonus',tn||' gagnent le défi « '||c.title||' » (+'||c.pts||').'); else perform sk.ev(g.id,null,'info','Défi terminé, sans vainqueur.'); end if;
+  when 'autopilot' then update sk.games set autopilot=(p->>'on')::boolean, next_drop=clock+600 where id=g.id;
+  when 'sandbox' then update sk.games set sandbox=(p->>'on')::boolean where id=g.id;
+  when 'rename' then update sk.teams set name=left(trim(regexp_replace(p->>'name','[<>]','','g')),24) where id=tid and trim(p->>'name')<>'';
+  when 'kick' then delete from sk.players where id=(p->>'id')::int and game=g.id and role='player';
+  when 'end' then
+    update sk.games set status='ended',ended_at=now() where id=g.id; update sk.duels set status='fled',done_at=now() where game=g.id and status='live';
+    update sk.players set lat=null,lng=null,pos_at=null where game=g.id;
+    perform sk.ev(g.id,null,'phase','Partie terminée ! Ouvrez le bilan.');
+  when 'reset' then perform sk.reset_game(g.id); if coalesce((p->>'players')::boolean,false) then delete from sk.players where game=g.id and role='player'; end if;
+  else return jsonb_build_object('error','Action inconnue.'); end case;
+  return jsonb_build_object('ok',true);
+end $$;
+
+-- ── API : photos et bilan ───────────────────────────────────────────
+create or replace function public.sk_photo(p_token text, p_id int) returns jsonb language plpgsql security definer set search_path='' as $$
+declare me sk.players; f sk.photos; begin
+  select * into me from sk.players where token=p_token; if not found then return jsonb_build_object('error','session'); end if;
+  select * into f from sk.photos where id=p_id and game=me.game;
+  if not found or not (me.role='gm' or f.team=me.team or (select status from sk.games where id=me.game)='ended') then return jsonb_build_object('error','Photo introuvable.'); end if;
+  return jsonb_build_object('data',f.data);
+end $$;
+
+create or replace function public.sk_recap(p_token text) returns jsonb language plpgsql security definer set search_path='' as $$
+declare me sk.players; g sk.games; allv boolean; begin
+  select * into me from sk.players where token=p_token; if not found then return jsonb_build_object('error','session'); end if;
+  select * into g from sk.games where id=me.game; allv := me.role='gm' or g.status='ended';
+  return jsonb_build_object('all',allv,'status',g.status,'t0',extract(epoch from g.started_at),'t1',extract(epoch from coalesce(g.ended_at,now())),
+   'teams',(select jsonb_agg(jsonb_build_object('id',t.id,'name',t.name,'color',t.color,'shape',t.shape,'score',case when allv then round(t.score) end,'stats',t.stats,'obj',sk.objective(t.objective)->>'nom','obj_done',t.objective_done,
+      'n',(select count(*) from sk.holdings h where h.team=t.id),'visites',(select count(*) from sk.visits v where v.team=t.id)) order by t.score desc) from sk.teams t where t.game=g.id and (allv or t.id=me.team)),
+   'photos',(select coalesce(jsonb_agg(jsonb_build_object('id',f.id,'t',f.team,'s',f.sector,'n',f.n,'by',f.by_name,'loved',f.loved) order by f.loved desc,f.id),'[]') from sk.photos f where f.game=g.id and f.status<>'rejected' and (allv or f.team=me.team)),
+   'visited',(select coalesce(jsonb_agg(distinct v.sector),'[]') from sk.visits v where v.game=g.id and (allv or v.team=me.team)),
+   'tracks',(select coalesce(jsonb_agg(jsonb_build_array(k.team,round(extract(epoch from k.at)),round(k.lat::numeric,5),round(k.lng::numeric,5)) order by k.at),'[]') from sk.tracks k where k.game=g.id and (allv or k.team=me.team)),
+   'caps',case when allv then (select coalesce(jsonb_agg(jsonb_build_array(round(extract(epoch from c.at)),c.sector,c.team,c.level) order by c.at),'[]') from sk.captures c where c.game=g.id) else '[]'::jsonb end);
+end $$;
+
+-- ── Réservé à la fonction Edge « informateur » (clé de service) ─────
+create or replace function public.sk_informer_open(p_token text, p_msg text) returns jsonb language plpgsql security definer set search_path='' as $$
+declare me sk.players; t sk.teams; g sk.games; m text; begin
+  select * into me from sk.players where token=p_token and role='player'; if not found then return jsonb_build_object('error','session'); end if;
+  select * into g from sk.games where id=me.game; select * into t from sk.teams where id=me.team;
+  if g.status<>'live' then return jsonb_build_object('error','L''informateur dort.'); end if;
+  if (select count(*) from sk.chat where team=t.id and who='me' and at>now()-interval '30 minutes')>=25 then return jsonb_build_object('error','L''informateur en a assez pour l''instant.'); end if;
+  m := left(trim(regexp_replace(coalesce(p_msg,''),'[<>]','','g')),240); if m='' then return jsonb_build_object('error','Message vide.'); end if;
+  insert into sk.chat(game,team,who,msg) values(g.id,t.id,'me',m);
+  return jsonb_build_object('team',t.name,'player',me.name,'ready',t.intel_at is null or t.intel_at<now()-interval '20 minutes',
+    'log',(select jsonb_agg(jsonb_build_object('w',z.who,'m',z.msg) order by z.id) from (select * from sk.chat where team=t.id order by id desc limit 10) z));
+end $$;
+
+create or replace function public.sk_informer_close(p_token text, p_reply text, p_give boolean) returns jsonb language plpgsql security definer set search_path='' as $$
+declare me sk.players; t sk.teams; r text; begin
+  select * into me from sk.players where token=p_token and role='player'; if not found then return jsonb_build_object('error','session'); end if;
+  select * into t from sk.teams where id=me.team for update;
+  if p_reply is null then select sk.informer_local(t,(select msg from sk.chat where team=t.id and who='me' order by id desc limit 1)) into r;
+  else
+    r := left(p_reply,500);
+    if p_give and (t.intel_at is null or t.intel_at<now()-interval '20 minutes') then
+      r := r||' '||sk.make_intel(t.id); update sk.teams set intel_at=now(),riddle=null where id=t.id; perform sk.stat(t.id,'tuyaux'); end if;
+  end if;
+  insert into sk.chat(game,team,who,msg) values(t.game,t.id,'bot',r);
+  return jsonb_build_object('ok',true,'reply',r);
+end $$;
+
+-- ── Droits ──────────────────────────────────────────────────────────
+revoke all on all functions in schema sk from public;
+revoke all on function public.sk_informer_open(text,text), public.sk_informer_close(text,text,boolean) from public, anon, authenticated;
+grant execute on function public.sk_informer_open(text,text), public.sk_informer_close(text,text,boolean) to service_role;
+revoke all on function public.sk_join(text,text), public.sk_team(text), public.sk_sync(text,bigint,double precision,double precision,double precision), public.sk_act(text,text,jsonb), public.sk_gm(text,text,jsonb), public.sk_photo(text,int), public.sk_recap(text) from public, authenticated;
+grant execute on function public.sk_join(text,text), public.sk_team(text), public.sk_sync(text,bigint,double precision,double precision,double precision), public.sk_act(text,text,jsonb), public.sk_gm(text,text,jsonb), public.sk_photo(text,int), public.sk_recap(text) to anon;
