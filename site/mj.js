@@ -24,8 +24,8 @@ export async function consoleMJ(tk) {
   carte = creerCarte('carte', { surSecteur: secteur, surCarte: largage });
   duel = ecranDuel({ equipe: null, act: () => { }, fumi: () => false, annuler: () => gm('duel_cancel') });
   $('.onglets', app).onclick = e => { const b = e.target.closest('[data-o]'); if (b) { activerSon(); onglet(b.dataset.o); } };
-  $('[data-tout]', app).onclick = () => carte.tout(); $('[data-3d]', app).onclick = () => carte.relief();
-  carte.map.once('load', () => carte.tout()); $('.haut', app).onclick = entete; zones();
+  $('[data-tout]', app).onclick = () => carte.tout(56); $('[data-3d]', app).onclick = () => carte.relief();
+  carte.map.once('load', () => carte.tout(56)); $('.haut', app).onclick = entete; zones();
   await sync(); onglet(d?.game.status === 'lobby' ? 'equipes' : 'carte');
   const b = () => setTimeout(() => sync().then(b), d?.duel?.status === 'live' ? 1000 : 2600); b(); setInterval(() => d && haut(), 1000);
   navigator.geolocation?.watchPosition(x => { pos = { lat: x.coords.latitude, lng: x.coords.longitude, acc: x.coords.accuracy, at: Date.now() }; carte.moi(pos.lat, pos.lng); }, () => { }, { enableHighAccuracy: true, maximumAge: 8000 });

@@ -69,7 +69,8 @@ label.et{font-weight:600;font-size:15px;display:block;margin-bottom:5px}
 .vue>.dedans{max-width:640px;margin:0 auto}
 .vue[hidden],[hidden]{display:none!important}
 .corps:not([data-tab=carte]) :is(.outils,.bandeau,.fiche){display:none}
-#carte{position:absolute;inset:0;background:#DDE3F0}
+#carte{position:absolute;inset:0;background:#DDE3F0;isolation:isolate;z-index:0}
+.vue{z-index:2}
 .onglets{display:flex;background:#fff;border-top:2px solid var(--encre);padding:0 4px var(--sab);z-index:5}
 .onglets button{flex:1;padding:8px 2px 9px;font:600 15px/1 BC;color:var(--gris);display:flex;flex-direction:column;align-items:center;gap:4px;position:relative;min-height:54px}
 .onglets button svg{width:24px;height:24px}
