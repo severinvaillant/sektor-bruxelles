@@ -3,6 +3,8 @@
 import { writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { LIEUX, DEVISES } from '../data/lieux.mjs';
+import { DEFIS, ECLAIRS } from '../data/defis.mjs';
+import { MUSIQUE, SONO } from '../data/musique.mjs';
 const require = createRequire(process.env.NODE_LIB || '/home/claude/sektor/');
 const { Delaunay } = await import(require.resolve('d3-delaunay'));
 const q = s => "'" + String(s).replace(/'/g, "''") + "'";
@@ -29,6 +31,9 @@ const RIDDLES = [
   ["Au XVIe siècle, on ne se battait plus dans la tour Noire. On y faisait quoi ?", ['boi', 'taverne', 'bier', 'verre', 'boire', 'picol']],
 ];
 sql += 'truncate sk.riddles restart identity;\ninsert into sk.riddles(q,a) values\n' + RIDDLES.map(([a, b]) => `(${q(a)},array[${b.map(q).join(',')}])`).join(',\n') + ';\n';
+sql += 'insert into sk.songs(ref,artist,title,year,fr) values\n' + MUSIQUE.map(m => `(${m[0]},${q(m[1])},${q(m[2])},${m[3]},${m[4]})`).join(',\n') + '\non conflict(ref) do update set artist=excluded.artist,title=excluded.title,year=excluded.year,fr=excluded.fr;\n';
+sql += 'insert into sk.defis(media,txt) values\n' + DEFIS.map(d => `(${q(d[0])},${q(d[1])})`).join(',\n') + '\non conflict(txt) do update set media=excluded.media;\n';
+writeFileSync(new URL('../site/extras.js', import.meta.url), '// Fichier généré par outils/construire.mjs\nexport const ECLAIRS=' + JSON.stringify(ECLAIRS) + ';\nexport const SONO=' + JSON.stringify(SONO) + ';\n');
 writeFileSync(new URL('../supabase/03_donnees.sql', import.meta.url), sql);
 
 // Contour de jeu dessiné autour du centre (le « Pentagone » simplifié)

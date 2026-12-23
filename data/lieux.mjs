@@ -19,7 +19,7 @@ export const LIEUX = [
   texte:[
    "Tout ce monde pour une statuette de 55,5 cm. Une fontaine de ce nom existait déjà au XVe siècle et servait vraiment à distribuer l'eau du quartier. Le bronze actuel a été commandé en 1619 au sculpteur Jérôme Duquesnoy l'Ancien.",
    "Celui que vous voyez est une copie, en place depuis 1965. L'original est à l'abri au musée de la Ville, dans la Maison du Roi, sur la Grand-Place."],
-  anecdote:"En 1747, des soldats français tentent de voler le petit bonhomme. Pour calmer la ville, Louis XV lui offre un habit de gentilhomme et le décore de la croix de Saint-Louis. En 1817, un ancien forçat le vole pour de bon : on retrouve la statue en onze morceaux.",
+  anecdote:"En 1747, des soldats français tentent de voler le petit bonhomme. Pour calmer la ville, Louis XV lui offre un habit de gentilhomme et le décore de la croix de Saint-Louis. En 1817, un repris de justice le vole pour de bon : la statue est brisée en onze morceaux.",
   reperer:"Est-il habillé aujourd'hui ? Sa garde-robe est immense et il change souvent de tenue.",
   photos:["Rejouez la scène avec une bouteille d'eau (bien fermée, on reste corrects) et la statue en arrière-plan.","Créez le prochain costume de Manneken-Pis avec ce que vous avez sur vous, et faites-le porter à l'un de vous devant la fontaine."],
   quiz:[
@@ -32,7 +32,8 @@ export const LIEUX = [
    "Le palais a été élevé entre 1868 et 1873 par Léon Suys, au moment où Bruxelles enterrait sa rivière, la Senne. Insalubre et sujette aux crues, elle a été voûtée de 1867 à 1871 pour faire place aux grands boulevards, dans le goût parisien.",
    "La Bourse elle-même avait été fondée en 1801 par un décret de Napoléon Bonaparte. Pendant des décennies, elle a déménagé de local en local avant d'obtenir ce palais."],
   anecdote:"Vous marchez sur une rivière. Pas une métaphore : la Senne traversait le centre à ciel ouvert, avec ses îles, ses moulins et ses odeurs.",
-  reperer:"Les deux lions qui gardent l'escalier, et la foule de sculptures au-dessus des colonnes.",
+  musique:"À deux pas, sur le boulevard Anspach, l'Ancienne Belgique est la salle de concert mythique de la ville. En 1955, un certain Jacques Brel y jouait… en première partie.",
+  reperer:"Les deux lions de l'escalier. L'un dresse la tête, l'autre la baisse : la hausse et la baisse des cours.",
   photos:["Krach boursier : mimez la panique totale de traders sur les marches ou devant le palais.","Un lion de la Bourse et sa parfaite imitation humaine, côte à côte."],
   quiz:[
    {q:"Quelle rivière coule, cachée, sous les boulevards du centre ?",c:["La Senne","La Dyle","L'Escaut","La Meuse"]},
@@ -68,7 +69,7 @@ export const LIEUX = [
    "En 1252, l'évêque de Cambrai autorise les béguines à bâtir ici un vaste enclos. Ces femmes vivaient en communauté, chacune dans sa maison, avec leur blanchisserie, leur moulin sur la Senne et leur hôpital.",
    "L'enclos a disparu, l'église est restée. La gothique a été pillée par les calvinistes en 1579 ; la première pierre de celle-ci, une merveille baroque, date de 1657."],
   anecdote:"En 2000, un incendie ravage la charpente. L'église a été restaurée et elle est aujourd'hui connue pour son engagement auprès des sans-papiers, sous le nom de House of Compassion.",
-  reperer:"Les trois pignons de la façade, et le calme soudain à deux minutes des grands boulevards.",
+  reperer:"Les volutes baroques de la façade, et le calme soudain à deux minutes des grands boulevards.",
   photos:["Le lieu est un refuge : faites une photo toute en symétrie, un de chaque côté de la façade, sans un bruit.","Trouvez l'angle où la façade paraît la plus immense par rapport à vous."],
   quiz:[
    {q:"Qui étaient les béguines ?",c:["Des femmes vivant en communauté","Des marchandes de poisson du port","Des soldates de la garde ducale","Des brodeuses de la cour d'Espagne"]},
@@ -80,6 +81,7 @@ export const LIEUX = [
    "La place naît du grand chantier de voûtement de la Senne (1867-1871). Bruxelles s'offre alors de larges boulevards à la parisienne, bordés d'hôtels, de théâtres puis de cinémas. Elle porte le nom de Charles de Brouckère, bourgmestre et figure de la révolution de 1830.",
    "Une église se dressait encore en plein milieu, celle des Augustins. Elle a été démolie en 1893, mais sa façade a été remontée pierre par pierre à Ixelles, sur l'église de la Trinité."],
   anecdote:"L'hôtel Métropole a accueilli en 1911 le premier congrès Solvay de physique. Autour de la table : Albert Einstein, Marie Curie, Max Planck, Henri Poincaré…",
+  musique:"« C'était au temps où Bruxelles bruxellait » : dans sa chanson de 1962, Jacques Brel plante justement son décor place De Brouckère, entre omnibus et crinolines.",
   reperer:"La façade du Métropole, et la perspective des boulevards qui se séparent en Y vers le nord.",
   photos:["Refaites la photo du congrès Solvay : poses sérieuses, regard de génie, moustaches bienvenues.","Tournage des années folles : une image de film muet au milieu de la place."],
   quiz:[
@@ -92,7 +94,8 @@ export const LIEUX = [
    "Le 25 août 1830, le théâtre de la Monnaie joue « La Muette de Portici », un opéra d'Auber sur un soulèvement à Naples. Un air sur l'amour sacré de la patrie électrise la salle, des spectateurs sortent en criant, et l'émeute gagne la ville. Quelques semaines plus tard, la Belgique est indépendante.",
    "La place doit son nom à l'atelier où l'on frappait la monnaie, installé ici au Moyen Âge. Le premier théâtre date de 1700 ; Napoléon jugeait que la ville en méritait un plus digne."],
   anecdote:"Un pays né d'une soirée à l'opéra : peu de nations peuvent en dire autant.",
-  reperer:"Le fronton sculpté au-dessus des colonnes : c'est l'une des parties anciennes du théâtre.",
+  musique:"De 1960 à 1987, le chorégraphe Maurice Béjart a fait de la Monnaie la maison de son Ballet du XXe siècle. Son fameux « Boléro » a été créé ici même, en janvier 1961.",
+  reperer:"La façade à colonnes : elle date de 1819 et a survécu à l'incendie qui a obligé Joseph Poelaert à reconstruire le reste en 1855.",
   photos:["Déclenchez la révolution : un chante, l'autre brandit le poing, le théâtre derrière.","Le grand final d'opéra : une mort interminable et très mal jouée sur la place."],
   quiz:[
    {q:"Quel opéra met le feu aux poudres le 25 août 1830 ?",c:["La Muette de Portici","Les Noces de Figaro","Le Barbier de Séville","La Flûte enchantée"]},
@@ -176,6 +179,7 @@ export const LIEUX = [
    "Pendant des siècles, le palais du Coudenberg a dominé la ville. Charles Quint y a vécu. Dans la nuit du 3 au 4 février 1731, un feu prend dans les cuisines où l'on préparait des confiseries pour le bal. Le palais brûle, et ses ruines restent là plus de quarante ans.",
    "On finit par tout niveler pour tracer cette place néo-classique, à partir de 1775. Les caves et une rue ancienne existent toujours dessous et se visitent."],
   anecdote:"À deux pas, le musée des Instruments de musique occupe l'ancien grand magasin Old England, une dentelle de fer et de verre de 1899. Il possède près de 10 000 instruments.",
+  musique:"Parmi les trésors du musée, des instruments d'Adolphe Sax. L'inventeur du saxophone est belge, né à Dinant. Sans lui, pas de solo dans « Baker Street » ni dans « Careless Whisper ».",
   reperer:"Au centre, le croisé à cheval est Godefroid de Bouillon. En enfilade, au bout de la rue, la silhouette du palais de justice.",
   photos:["Godefroid de Bouillon et sa monture : l'un est le cheval, l'autre le chevalier.","Orchestre sans instruments devant la façade noire d'Old England."],
   quiz:[
@@ -210,8 +214,9 @@ export const LIEUX = [
   titre:'La paroisse de Bruegel',
   texte:[
    "Une charte de 1134 mentionne déjà une chapelle à cet endroit, « hors les murs ». Le quartier grandit, la chapelle devient une église à partir de 1210. Incendies, saccages, bombardement : elle a été cassée et refaite tant de fois qu'on y lit le passage du roman au gothique.",
-   "Pieter Bruegel l'Ancien s'y est marié en 1563, et c'est ici qu'il a été enterré six ans plus tard. Il habitait tout près, dans les Marolles."],
-  anecdote:"Le clocher à bulbe, posé après le bombardement de 1695, donne à l'église cette silhouette un peu de travers entre deux époques.",
+   "Pieter Bruegel l'Ancien s'y est marié en 1563 avec Mayken Coecke, la fille de son maître, et c'est ici qu'il a été enterré six ans plus tard."],
+  anecdote:"Le bombardement de 1695 a emporté la flèche. Le clocher baroque en ardoise, posé pendant la restauration de 1699-1708, donne à l'église cette silhouette à cheval sur deux époques.",
+  musique:"Place de la Vieille-Halle-aux-Blés, tout près, Jacques Brel chante les bras ouverts : c'est « L'Envol », un bronze de Tom Frantzen, le sculpteur du Zinneke.",
   reperer:"Un peu plus haut vers le boulevard de l'Empereur, la tour Anneessens : un angle de la première enceinte, avec ses meurtrières.",
   photos:["Rejouez un tableau de Bruegel à deux : noce paysanne, aveugles en file ou jeux d'enfants.","Trouvez la tour Anneessens, et faites-vous passer pour ses prisonniers."],
   quiz:[
@@ -224,7 +229,7 @@ export const LIEUX = [
    "Avec 26 000 m² au sol, le palais de justice de Joseph Poelaert dépasse la basilique Saint-Pierre de Rome. Il est considéré comme le plus grand bâtiment construit au XIXe siècle.",
    "Les échafaudages posés en 1984 y sont restés si longtemps qu'il a fallu les rénover eux aussi. La façade principale en a enfin été libérée à la fin de l'été 2026 : vous êtes parmi les premiers visiteurs à la voir ainsi depuis plus de quarante ans."],
   anecdote:"Pour bâtir ce colosse, on a exproprié tout un morceau des Marolles. Les habitants ont inventé une insulte à la mesure du préjudice : « schieven architek », l'architecte de travers.",
-  reperer:"La vue sur toute la ville depuis la balustrade, avec sa table d'orientation. Par temps clair, on aperçoit l'Atomium.",
+  reperer:"La vue sur toute la ville depuis la balustrade, avec sa table d'orientation. Par temps clair, on aperçoit l'Atomium. L'ascenseur de verre, gratuit, plonge directement dans les Marolles : un raccourci précieux.",
   photos:["Trouvez l'Atomium (ou l'endroit où il devrait être) et montrez-le comme des explorateurs.","Procès express : un accusé, un avocat, devant les colonnes."],
   quiz:[
    {q:"Quelle insulte les Marolliens ont-ils inventée pour Poelaert ?",c:["Schieven architek","Dikke nek","Zotte zinneke","Vieux peï"]},

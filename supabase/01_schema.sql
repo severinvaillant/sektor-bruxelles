@@ -14,6 +14,9 @@ create table sk.quiz(
 
 create table sk.riddles(id serial primary key, q text not null, a text[] not null);
 
+create table sk.songs(id serial primary key, ref bigint not null unique, artist text not null, title text not null, year int not null, fr boolean not null);
+create table sk.defis(id serial primary key, media text not null, txt text not null unique);
+
 create table sk.games(
   id uuid primary key default gen_random_uuid(), created_at timestamptz not null default now(),
   status text not null default 'lobby',           -- lobby | live | paused | ended
@@ -23,7 +26,7 @@ create table sk.games(
   last_tick timestamptz not null default now(),
   plan int[] not null default '{15,60,65,25,15}',
   started_at timestamptz, ended_at timestamptz,
-  autopilot boolean not null default true, next_drop double precision not null default 1500,
+  autopilot boolean not null default true, next_drop double precision not null default 1500, next_blind double precision not null default 2400,
   double_until timestamptz, sandbox boolean not null default false,
   hide_scores boolean not null default false);
 
@@ -59,7 +62,7 @@ create table sk.photos(
   id serial primary key, game uuid not null references sk.games on delete cascade,
   team int not null references sk.teams on delete cascade, sector text not null references sk.sectors,
   mission int references sk.missions on delete cascade, by_name text, n int not null default 0,
-  data text not null, status text not null default 'pending', loved boolean not null default false,
+  media text not null default 'photo', defi text, data text, status text not null default 'pending', loved boolean not null default false,
   at timestamptz not null default now());
 create index on sk.photos(game,status);
 
@@ -91,6 +94,11 @@ create table sk.cooldowns(game uuid not null references sk.games on delete casca
 create table sk.challenges(
   id serial primary key, game uuid not null references sk.games on delete cascade, title text not null, txt text not null,
   pts int not null, until timestamptz not null, winner int references sk.teams on delete cascade, closed boolean not null default false);
+
+create table sk.blind(
+  id serial primary key, game uuid not null references sk.games on delete cascade, song int not null references sk.songs,
+  choices jsonb not null, right_i int not null, until timestamptz not null, answers jsonb not null default '{}',
+  closed_at timestamptz);
 
 create table sk.chat(
   id serial primary key, game uuid not null references sk.games on delete cascade,

@@ -189,9 +189,37 @@ begin
   end if;
 end $$;
 
+-- ── Blind test ──────────────────────────────────────────────────────
+create or replace function sk.song_choices(sid int) returns jsonb language plpgsql volatile set search_path='' as $$
+declare z sk.songs; a text[]; r int;
+begin
+  select * into z from sk.songs where id=sid;
+  select array_agg(x.l) into a from (select y.l from (select distinct on (o.artist) o.artist||', « '||o.title||' »' l, o.fr, abs(o.year-z.year) d from sk.songs o where o.artist<>z.artist order by o.artist,random()) y
+    order by (y.fr=z.fr) desc, (y.d<=12) desc, random() limit 3) x;
+  r := floor(random()*4)::int;
+  a := a[1:r]||(z.artist||', « '||z.title||' »')||a[r+1:3];
+  return jsonb_build_object('c',to_jsonb(a),'r',r);
+end $$;
+
+create or replace function sk.blind_start(g uuid) returns void language plpgsql set search_path='' as $$
+declare z sk.songs; j jsonb;
+begin
+  if exists(select 1 from sk.blind where game=g and closed_at is null) then return; end if;
+  select * into z from sk.songs o where not exists(select 1 from sk.blind b where b.game=g and b.song=o.id) order by random() limit 1;
+  j := sk.song_choices(z.id);
+  insert into sk.blind(game,song,choices,right_i,until) values(g,z.id,j->'c',(j->>'r')::int,now()+interval '3 minutes');
+  perform sk.ev(g,null,'defi','Blind test général ! 3 minutes pour répondre. Première équipe juste : +50, les suivantes : +25.');
+end $$;
+
+create or replace function sk.blind_close(b sk.blind) returns void language plpgsql set search_path='' as $$
+begin
+  update sk.blind set closed_at=now() where id=b.id;
+  perform sk.ev(b.game,null,'info','Le blind test, c''était '||(b.choices->>b.right_i)||'.');
+end $$;
+
 -- ── Battement de cœur du jeu : appelé à chaque synchronisation ──────
 create or replace function sk.tick(gid uuid) returns void language plpgsql set search_path='' as $$
-declare g sk.games; dt double precision; mult double precision; s record; d record;
+declare g sk.games; dt double precision; mult double precision; s record; d record; b sk.blind;
 begin
   select * into g from sk.games where id=gid for update;
   if g.status='live' then
@@ -210,11 +238,15 @@ begin
           update sk.games set next_drop=clock+1200 where id=gid;
         end if;
       end if;
+      if g.autopilot and g.phase between 1 and 3 and g.clock+dt>=g.next_blind then
+        perform sk.blind_start(gid); update sk.games set next_blind=clock+2400 where id=gid;
+      end if;
       update sk.games set clock=clock+dt, phase_left=greatest(0,phase_left-dt) where id=gid;
       if g.phase_left-dt<=0 and g.phase<4 then perform sk.enter_phase(gid,g.phase+1); end if;
     end if;
   end if;
   update sk.games set last_tick=now() where id=gid;
+  for b in select * from sk.blind where game=gid and closed_at is null and until<now() loop perform sk.blind_close(b); end loop;
   for d in select id,teams,moves,st,deadline from sk.duels where game=gid and status='live' loop
     if d.deadline<now() then perform sk.duel_resolve(d.id); end if;
   end loop;
@@ -229,7 +261,7 @@ declare o text[]; t record; i int:=1;
 begin
   delete from sk.missions where game=gid; delete from sk.photos where game=gid; delete from sk.visits where game=gid;
   delete from sk.events where game=gid; delete from sk.drops where game=gid; delete from sk.duels where game=gid;
-  delete from sk.cooldowns where game=gid; delete from sk.challenges where game=gid; delete from sk.chat where game=gid;
+  delete from sk.cooldowns where game=gid; delete from sk.challenges where game=gid; delete from sk.chat where game=gid; delete from sk.blind where game=gid;
   delete from sk.tracks where game=gid; delete from sk.captures where game=gid; delete from sk.holdings where game=gid;
   insert into sk.holdings(game,sector,team,level) select gid,s.id,t2.id,case when t2.id is null then 0 else 1 end
     from sk.sectors s left join sk.teams t2 on t2.game=gid and t2.hq=s.id;
@@ -239,7 +271,7 @@ begin
       objective_done=null,bounty=false,riddle=null,intel_at=null,stats='{}' where id=t.id; i:=i+1;
   end loop;
   update sk.games set status='lobby',phase=0,phase_left=plan[1]*60,clock=0,last_tick=now(),started_at=null,ended_at=null,
-    next_drop=1500,double_until=null,hide_scores=false where id=gid;
+    next_drop=1500,next_blind=2400,double_until=null,hide_scores=false where id=gid;
 end $$;
 
 create or replace function sk.new_game() returns jsonb language plpgsql set search_path='' as $$
@@ -421,6 +453,9 @@ begin
         and (isgm or p.team=me.team or (t.sonar_until>now() and p.team is not null and not coalesce(q.jam_until>now(),false)))),
     'drops',(select coalesce(jsonb_agg(jsonb_build_object('id',d.id,'lat',d.lat,'lng',d.lng,'label',d.label,'exp',extract(epoch from d.expires_at))),'[]') from sk.drops d where d.game=g.id and d.claimed_by is null and d.expires_at>now()),
     'challenge',(select jsonb_build_object('id',c.id,'title',c.title,'txt',c.txt,'pts',c.pts,'until',extract(epoch from c.until)) from sk.challenges c where c.game=g.id and not c.closed order by c.id desc limit 1),
+    'blind',(select jsonb_build_object('id',b.id,'ref',z.ref,'c',b.choices,'until',extract(epoch from b.until),'mine',b.answers->(me.team::text),'n',(select count(*) from jsonb_object_keys(b.answers)),
+        'right',case when b.closed_at is not null or b.answers ? (me.team::text) or isgm then b.right_i end,'done',b.closed_at is not null)
+        from sk.blind b join sk.songs z on z.id=b.song where b.game=g.id and (b.closed_at is null or b.closed_at>now()-interval '15 seconds') order by b.id desc limit 1),
     'duel',(select jsonb_build_object('id',d.id,'kind',d.kind,'teams',to_jsonb(d.teams),'st',d.st,'round',d.round,'deadline',extract(epoch from d.deadline),'status',d.status,'winner',d.winner,
         'ready',(select coalesce(jsonb_agg(k),'[]') from jsonb_object_keys(d.moves) k),'mine',d.moves->(me.team::text),'last',d.log->-1,
         'done',case when d.done_at is not null then extract(epoch from d.done_at) end)
@@ -430,8 +465,8 @@ begin
   if not isgm then
     res := res||jsonb_build_object(
       'visited',(select coalesce(jsonb_agg(sector),'[]') from sk.visits where team=t.id),
-      'used',(select coalesce(jsonb_object_agg(sector,u),'{}') from (select sector,jsonb_build_object('photo',count(*) filter(where kind='photo' and status<>'open'),'quiz',count(*) filter(where kind='quiz' and status<>'open')) u from sk.missions where team=t.id group by sector) z),
-      'cds',(select coalesce(jsonb_object_agg(substr(key,length('hack:'||t.id||':')+1),extract(epoch from until)),'{}') from sk.cooldowns where game=g.id and until>now() and key like 'hack:'||t.id||':%'),
+      'used',(select coalesce(jsonb_object_agg(sector,u),'{}') from (select sector,jsonb_build_object('photo',count(*) filter(where kind='photo' and status not in ('open','drop')),'quiz',count(*) filter(where kind='quiz' and status<>'open'),'music',count(*) filter(where kind='music' and status not in ('open','drop')),'defi',count(*) filter(where kind='defi' and status not in ('open','drop'))) u from sk.missions where team=t.id group by sector) z),
+      'cds',(select coalesce(jsonb_object_agg(replace(key,':'||t.id||':',':'),extract(epoch from until)),'{}') from sk.cooldowns where game=g.id and until>now() and (key like 'hack:'||t.id||':%' or key like 'music:'||t.id||':%')),
       'contacts',case when g.status='live' and g.phase between 1 and 3 and t.ko_until is distinct from null and t.ko_until>now() then '[]'::jsonb
         when g.status='live' and g.phase between 1 and 3 then (select coalesce(jsonb_agg(q.id),'[]') from sk.teams q where q.game=g.id and q.id<>t.id and not coalesce(q.ko_until>now(),false)
           and sk.cd(g.id,'duel:'||least(q.id,t.id)||':'||greatest(q.id,t.id)) is null and sk.team_gap(q.id,t.id)<=100
@@ -439,14 +474,14 @@ begin
   else
     res := res||jsonb_build_object(
       'players',(select coalesce(jsonb_agg(jsonb_build_object('id',p.id,'n',p.name,'t',p.team,'seen',round(extract(epoch from now()-p.seen)),'age',round(extract(epoch from now()-p.pos_at))) order by p.team,p.id),'[]') from sk.players p where p.game=g.id and p.role<>'gm'),
-      'photos',(select coalesce(jsonb_agg(jsonb_build_object('id',f.id,'t',f.team,'s',f.sector,'n',f.n,'by',f.by_name,'at',extract(epoch from f.at)) order by f.id),'[]') from sk.photos f where f.game=g.id and f.status='pending'));
+      'photos',(select coalesce(jsonb_agg(jsonb_build_object('id',f.id,'t',f.team,'s',f.sector,'n',f.n,'by',f.by_name,'media',f.media,'defi',f.defi,'at',extract(epoch from f.at)) order by f.id),'[]') from sk.photos f where f.game=g.id and f.status='pending'));
   end if;
   return res;
 end $$;
 
 -- ── API : actions des joueurs ───────────────────────────────────────
 create or replace function public.sk_act(p_token text, p_action text, p jsonb default '{}') returns jsonb language plpgsql security definer set search_path='' as $$
-declare me sk.players; g sk.games; t sk.teams; o sk.teams; s sk.sectors; h sk.holdings; m sk.missions; q sk.quiz; d sk.duels; dr sk.drops; why text; k text; n int; r text; lv int; c int; sid text; al int; ord int[];
+declare zo sk.songs; df sk.defis; j jsonb; bl sk.blind; me sk.players; g sk.games; t sk.teams; o sk.teams; s sk.sectors; h sk.holdings; m sk.missions; q sk.quiz; d sk.duels; dr sk.drops; why text; k text; n int; r text; lv int; c int; sid text; al int; ord int[];
 begin
   select * into me from sk.players where token=p_token and role='player';
   if not found then return jsonb_build_object('error','session'); end if;
@@ -458,7 +493,7 @@ begin
     why := sk.blocked(g,t,sid); if why is not null then return jsonb_build_object('error',why); end if;
     select * into h from sk.holdings where game=g.id and sector=sid;
     k := p->>'kind';
-    if h.team is not null and h.team<>t.id and k<>'hack' then return jsonb_build_object('error','Pour attaquer, il faut pirater le secteur.'); end if;
+    if h.team is not null and h.team<>t.id and k not in ('hack','music','defi') then return jsonb_build_object('error','Pour attaquer : piratage, blind test ou défi de rue.'); end if;
     if h.mine_team is not null and h.mine_team<>t.id then perform sk.boom(g.id,t.id,sid); return jsonb_build_object('boom',true); end if;
     update sk.missions set status='drop' where team=t.id and status='open' and kind<>'quiz';
     if k='hack' then
@@ -481,6 +516,20 @@ begin
       if n>=2 then return jsonb_build_object('error','Les deux photos sont déjà faites ici.'); end if;
       insert into sk.missions(game,team,sector,kind,n) values(g.id,t.id,sid,'photo',n) returning * into m;
       return jsonb_build_object('id',m.id,'n',n);
+    elsif k='music' then
+      if sk.cd(g.id,'music:'||t.id||':'||sid) is not null then return jsonb_build_object('error','Le DJ change de disque, patientez.'); end if;
+      if (select count(*) from sk.missions where team=t.id and sector=sid and kind='music' and status not in ('open','drop'))>=3 then return jsonb_build_object('error','Plus de disque ici.'); end if;
+      select * into zo from sk.songs z where not exists(select 1 from sk.missions w where w.team=t.id and w.kind='music' and w.n=z.id) order by random() limit 1;
+      if not found then select * into zo from sk.songs order by random() limit 1; end if;
+      j := sk.song_choices(zo.id);
+      insert into sk.missions(game,team,sector,kind,n,payload) values(g.id,t.id,sid,'music',zo.id,j) returning * into m;
+      return jsonb_build_object('id',m.id,'ref',zo.ref,'c',j->'c');
+    elsif k='defi' then
+      if (select count(*) from sk.missions where team=t.id and sector=sid and kind='defi' and status not in ('open','drop'))>=2 then return jsonb_build_object('error','Deux défis maximum par lieu.'); end if;
+      select * into df from sk.defis z where not exists(select 1 from sk.missions w where w.game=g.id and w.kind='defi' and w.n=z.id and (w.status<>'drop' or w.team=t.id)) order by random() limit 1;
+      if not found then select * into df from sk.defis order by random() limit 1; end if;
+      insert into sk.missions(game,team,sector,kind,n,payload) values(g.id,t.id,sid,'defi',df.id,jsonb_build_object('txt',df.txt)) returning * into m;
+      return jsonb_build_object('id',m.id,'txt',df.txt,'media',df.media);
     end if;
     return jsonb_build_object('error','Mission inconnue.');
 
@@ -502,6 +551,21 @@ begin
       end if;
       if m.at>now()-interval '4 seconds' then return jsonb_build_object('error','Trop rapide pour être honnête.'); end if;
       perform sk.set_cd(g.id,'hack:'||t.id||':'||m.sector,240); perform sk.stat(t.id,'piratages');
+    elsif m.kind='music' then
+      perform sk.set_cd(g.id,'music:'||t.id||':'||m.sector,60);
+      if (p->>'answer')::int is distinct from (m.payload->>'r')::int then
+        update sk.missions set status='fail',done_at=now() where id=m.id; return jsonb_build_object('ok',false,'right',m.payload->'c'->>((m.payload->>'r')::int));
+      end if;
+      perform sk.stat(t.id,'blind');
+    elsif m.kind='defi' then
+      k := p->>'media';
+      if k='ext' then null;
+      elsif k='photo' and p->>'data' like 'data:image/jpeg;base64,%' and length(p->>'data') between 1000 and 700000 then null;
+      elsif k='video' and p->>'data' ~ '^data:video/(mp4|webm)[^,]{0,60};base64,' and length(p->>'data') between 1000 and 6000000 then null;
+      else return jsonb_build_object('error','Fichier illisible ou trop lourd, réessayez.'); end if;
+      insert into sk.photos(game,team,sector,mission,by_name,media,defi,data) values(g.id,t.id,m.sector,m.id,me.name,k,m.payload->>'txt',case when k<>'ext' then p->>'data' end);
+      perform sk.ev(g.id,null,'photo','Défi à juger : '||t.name||', '||(select name from sk.sectors where id=m.sector)||'.',true);
+      perform sk.stat(t.id,'defis_rue'); perform sk.gain(t.id,25,15);
     elsif m.kind='photo' then
       if coalesce(length(p->>'data'),0)<1000 or length(p->>'data')>700000 or p->>'data' not like 'data:image/jpeg;base64,%' then return jsonb_build_object('error','Photo illisible, réessayez.'); end if;
       insert into sk.photos(game,team,sector,mission,by_name,n,data) values(g.id,t.id,m.sector,m.id,me.name,m.n,p->>'data');
@@ -615,6 +679,17 @@ begin
     perform sk.stat(t.id,'caisses'); perform sk.ev(g.id,null,'drop',t.name||' récupèrent : '||dr.label||'.');
     return jsonb_build_object('ok',true,'reward',dr.reward,'item',sk.item_name(k));
 
+  elsif p_action='blind' then
+    select * into bl from sk.blind where id=(p->>'id')::int and game=g.id and closed_at is null for update;
+    if not found then return jsonb_build_object('error','Trop tard !'); end if;
+    if bl.answers ? t.id::text then return jsonb_build_object('error','Votre équipe a déjà répondu.'); end if;
+    n := (p->>'answer')::int; if n is null then return jsonb_build_object('error','Choisissez une réponse.'); end if;
+    c := case when n<>bl.right_i then 0 when exists(select 1 from jsonb_each_text(bl.answers) z where z.value::int=bl.right_i) then 25 else 50 end;
+    bl.answers := bl.answers||jsonb_build_object(t.id::text,n); update sk.blind set answers=bl.answers where id=bl.id;
+    if c>0 then perform sk.gain(t.id,c,c/2.5); perform sk.stat(t.id,'blind'); perform sk.ev(g.id,null,'bonus',t.name||' ont trouvé le blind test (+'||c||').'); end if;
+    if (select count(*) from jsonb_object_keys(bl.answers))>=(select count(*) from sk.teams where game=g.id) then perform sk.blind_close(bl); end if;
+    return jsonb_build_object('ok',c>0,'pts',c,'right',bl.right_i);
+
   elsif p_action='sos' then
     if sk.cd(g.id,'sos:'||t.id) is not null then return jsonb_build_object('error','Message déjà envoyé, patientez.'); end if;
     perform sk.set_cd(g.id,'sos:'||t.id,20);
@@ -685,14 +760,15 @@ begin
   when 'photo' then
     select * into f from sk.photos where id=(p->>'id')::int and game=g.id for update; if not found or f.status<>'pending' then return jsonb_build_object('error','Photo déjà jugée.'); end if;
     if p->>'v'='no' then
-      update sk.photos set status='rejected' where id=f.id; perform sk.gain(f.team,-20,0);
+      update sk.photos set status='rejected' where id=f.id; perform sk.gain(f.team,case when f.defi is null then -20 else -45 end,0);
       select * into h from sk.holdings where game=g.id and sector=f.sector;
       if h.team=f.team then perform sk.set_owner(g.id,f.sector,f.team,h.level-1); end if;
-      perform sk.ev(g.id,f.team,'alerte','Photo refusée ('||(select name from sk.sectors where id=f.sector)||') : le secteur perd un niveau (−20).');
+      perform sk.ev(g.id,f.team,'alerte','Photo refusée ('||(select name from sk.sectors where id=f.sector)||') : le secteur perd un niveau.');
     else
       update sk.photos set status='ok',loved=(p->>'v'='love') where id=f.id;
       if p->>'v'='love' then perform sk.gain(f.team,30,10); perform sk.stat(f.team,'coups_de_coeur'); perform sk.ev(g.id,null,'bonus','Coup de cœur du maître du jeu pour '||sk.les((select name from sk.teams where id=f.team))||', '||(select name from sk.sectors where id=f.sector)||' (+30).'); end if;
     end if;
+  when 'blind' then if g.status<>'live' then return jsonb_build_object('error','La partie n''est pas en cours.'); end if; if exists(select 1 from sk.blind where game=g.id and closed_at is null) then return jsonb_build_object('error','Un blind test est déjà lancé.'); end if; perform sk.blind_start(g.id);
   when 'challenge' then
     update sk.challenges set closed=true where game=g.id;
     insert into sk.challenges(game,title,txt,pts,until) values(g.id,left(p->>'title',60),left(p->>'txt',300),coalesce((p->>'pts')::int,50),now()+make_interval(mins=>coalesce(n,8)));
@@ -720,7 +796,7 @@ declare me sk.players; f sk.photos; begin
   select * into me from sk.players where token=p_token; if not found then return jsonb_build_object('error','session'); end if;
   select * into f from sk.photos where id=p_id and game=me.game;
   if not found or not (me.role='gm' or f.team=me.team or (select status from sk.games where id=me.game)='ended') then return jsonb_build_object('error','Photo introuvable.'); end if;
-  return jsonb_build_object('data',f.data);
+  return jsonb_build_object('data',f.data,'media',f.media);
 end $$;
 
 create or replace function public.sk_recap(p_token text) returns jsonb language plpgsql security definer set search_path='' as $$
@@ -730,7 +806,7 @@ declare me sk.players; g sk.games; allv boolean; begin
   return jsonb_build_object('all',allv,'status',g.status,'t0',extract(epoch from g.started_at),'t1',extract(epoch from coalesce(g.ended_at,now())),
    'teams',(select jsonb_agg(jsonb_build_object('id',t.id,'name',t.name,'color',t.color,'shape',t.shape,'score',case when allv then round(t.score) end,'stats',t.stats,'obj',sk.objective(t.objective)->>'nom','obj_done',t.objective_done,
       'n',(select count(*) from sk.holdings h where h.team=t.id),'visites',(select count(*) from sk.visits v where v.team=t.id)) order by t.score desc) from sk.teams t where t.game=g.id and (allv or t.id=me.team)),
-   'photos',(select coalesce(jsonb_agg(jsonb_build_object('id',f.id,'t',f.team,'s',f.sector,'n',f.n,'by',f.by_name,'loved',f.loved) order by f.loved desc,f.id),'[]') from sk.photos f where f.game=g.id and f.status<>'rejected' and (allv or f.team=me.team)),
+   'photos',(select coalesce(jsonb_agg(jsonb_build_object('id',f.id,'t',f.team,'s',f.sector,'n',f.n,'by',f.by_name,'media',f.media,'defi',f.defi,'loved',f.loved) order by f.loved desc,f.id),'[]') from sk.photos f where f.game=g.id and f.status<>'rejected' and (allv or f.team=me.team)),
    'visited',(select coalesce(jsonb_agg(distinct v.sector),'[]') from sk.visits v where v.game=g.id and (allv or v.team=me.team)),
    'tracks',(select coalesce(jsonb_agg(jsonb_build_array(k.team,round(extract(epoch from k.at)),round(k.lat::numeric,5),round(k.lng::numeric,5)) order by k.at),'[]') from sk.tracks k where k.game=g.id and (allv or k.team=me.team)),
    'caps',case when allv then (select coalesce(jsonb_agg(jsonb_build_array(round(extract(epoch from c.at)),c.sector,c.team,c.level) order by c.at),'[]') from sk.captures c where c.game=g.id) else '[]'::jsonb end);
