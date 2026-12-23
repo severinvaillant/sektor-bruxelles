@@ -70,6 +70,11 @@ create or replace function sk.objective(k text) returns jsonb language sql immut
 create or replace function sk.enter_phase(g uuid, p int) returns void language plpgsql set search_path='' as $$
 declare t record; ok boolean; o jsonb;
 begin
+  -- Début des Actes II et III : tout le monde se voit pendant 3 minutes, pour provoquer les rencontres
+  if p in (2,3) and (select autopilot from sk.games where id=g) then
+    update sk.teams set sonar_until=now()+interval '3 minutes' where game=g;
+    perform sk.ev(g,null,'alerte','Projecteurs allumés : tout le monde voit tout le monde pendant 3 minutes. En chasse !');
+  end if;
   update sk.games set phase=p, phase_left=plan[p+1]*60, hide_scores=(p>=3) where id=g;
   if p=0 then perform sk.ev(g,null,'phase','Déploiement : rejoignez votre QG. Rien n''est encore capturable, mais les fiches de visite se débloquent déjà.');
   elsif p=1 then perform sk.ev(g,null,'phase','Acte I, la Conquête : les secteurs neutres sont à prendre. Les duels sont ouverts.');
@@ -122,7 +127,7 @@ begin
   perform sk.gain(w,pts,loot); perform sk.gain(l,0,-loot);
   update sk.teams set ko_until=now()+interval '5 minutes', bounty=false where id=l;
   perform sk.stat(w,'duels'); perform sk.stat(l,'defaites');
-  perform sk.set_cd(d.game,'duel:'||least(w,l)||':'||greatest(w,l),480);
+  perform sk.set_cd(d.game,'duel:'||least(w,l)||':'||greatest(w,l),360);
   perform sk.ev(d.game,null,'duel',wn||' battent '||sk.les(ln)||' en duel : +'||pts||' points, '||round(loot)||' crédits volés. '||ln||' sont K.-O. pour 5 minutes.');
   if d.sector is not null then
     select h2.* into h from sk.holdings h2 join sk.sectors s on s.id=h2.sector where h2.game=d.game and h2.sector=d.sector and h2.team=l and s.hq_idx is null;

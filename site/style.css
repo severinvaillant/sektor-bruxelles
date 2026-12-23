@@ -10,7 +10,7 @@
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 html,body{margin:0;height:100%;overscroll-behavior:none}
 body{font:400 16px/1.45 B,system-ui,sans-serif;color:var(--encre);background:var(--fond);overflow:hidden}
-#app{height:100dvh;display:flex;flex-direction:column}
+#app{height:calc(100dvh - var(--badge,0px));display:flex;flex-direction:column}
 h1,h2,h3{font-family:BC,sans-serif;font-weight:700;line-height:1.05;margin:0;letter-spacing:.005em;text-wrap:balance}
 h1{font-size:34px}h2{font-size:26px}h3{font-size:20px}
 p{margin:0 0 .7em}
@@ -81,6 +81,9 @@ label.et{font-weight:600;font-size:15px;display:block;margin-bottom:5px}
 .fiche{position:absolute;left:10px;right:10px;bottom:10px;background:#fff;border:2px solid var(--encre);border-radius:14px;padding:12px;z-index:4;max-width:520px;margin:0 auto;max-height:62%;overflow:auto}
 .fiche .etat{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:10px 2px;font-weight:500;font-size:15px}
 .fiche .fermer{position:absolute;right:4px;top:4px;width:44px;height:44px;font:700 24px/44px BC;color:#fff}
+.fiche .fermer.gauche{left:4px;right:auto}
+@media(max-height:720px){.fiche{padding:9px}.fiche .plaque{padding:6px 44px 7px}.fiche .plaque b{font-size:20px}.fiche .plaque i{display:none}.fiche .etat{margin:7px 2px}.fiche .btn.court{min-height:38px;font-size:16px}.fiche .fermer{height:36px;line-height:36px;top:0}.outils button{width:42px;height:42px}.outils{gap:6px}.haut .nom{font-size:18px}}
+@media(max-height:640px){.outils [data-3d]{display:none}}
 .niv{display:inline-flex;gap:3px}.niv i{width:13px;height:9px;border-radius:2px;background:var(--trait)}.niv i.on{background:currentColor}
 .outils{position:absolute;right:10px;top:10px;display:flex;flex-direction:column;gap:8px;z-index:3}
 .outils button{width:46px;height:46px;border-radius:10px;background:#fff;border:2px solid var(--encre);display:grid;place-items:center;font:700 16px BC}
@@ -140,7 +143,7 @@ label.et{font-weight:600;font-size:15px;display:block;margin-bottom:5px}
 .saisie{position:sticky;bottom:-24px;margin:0 -16px -24px;padding:10px 16px 16px;background:var(--fond);display:flex;gap:8px}
 
 /* Calque plein écran */
-.plein{position:fixed;inset:0;z-index:50;background:var(--fond);display:flex;flex-direction:column;overflow:auto;padding:calc(16px + var(--sat)) 18px calc(20px + var(--sab))}
+.plein{position:fixed;inset:0 0 var(--badge,0px) 0;z-index:50;background:var(--fond);display:flex;flex-direction:column;overflow:auto;padding:calc(16px + var(--sat)) 18px calc(20px + var(--sab))}
 .plein>.dedans{width:100%;max-width:480px;margin:auto;display:flex;flex-direction:column;gap:14px}
 .plein.nuit{background:var(--email2);color:#fff}
 .plein p{margin:0}.plein .regles p,.plein .lecture p,.lecture .dedans>div>p{margin:0 0 .7em}
