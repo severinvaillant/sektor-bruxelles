@@ -64,25 +64,36 @@ export async function extrait(ref) {
   const p = d.results?.[0]?.previewUrl; if (!p) throw new Error('extrait'); return cache[ref] = p;
 }
 let lecteur;
+const MUET = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+// À appeler pendant un geste : iOS n'autorise ensuite la lecture automatique que sur ce lecteur déjà « touché ».
+export const amorcer = () => { if (lecteur) return; lecteur = new Audio(MUET); lecteur.play().catch(() => { }); };
 export const couper = () => { lecteur?.pause(); };
 export async function jouer(ref) { const src = await extrait(ref); lecteur ??= new Audio(); if (lecteur.src !== src) lecteur.src = src; lecteur.currentTime = 0; await lecteur.play(); return lecteur; }
 
-// Écran de blind test. repondre(i) → {ok, right|message}. Renvoie le résultat, ou null si l'on quitte.
-export function blindtest(ref, choix, titre, repondre) {
+// Écran de blind test : titre et artiste à taper. paliers : secondes écoutables à chaque essai (la mission commence avec un tout petit bout).
+// repondre({titre, artiste, abandon}) → {ok, titre, artiste, reste, fini, right}. Renvoie le résultat final, ou null si l'on quitte.
+export function blindtest({ ref, titre, repondre, paliers, reste, deja, aide }) {
   return new Promise(fin => {
-    const p = plein(`<div class="haute"><h2>${h(titre)}</h2><button class="quitter" data-q>Quitter</button></div><button class="btn" data-play>Écouter l’extrait</button><div class="chrono" style="background:var(--trait)"><i style="width:0"></i></div><div class="choix">${choix.map((c, i) => `<button data-i="${i}">${h(c)}</button>`).join('')}</div><p class="petit" data-m>Une seule réponse. Montez le son ou partagez les écouteurs.</p>`);
-    extrait(ref).catch(() => { }); let a, fini = false;
-    const maj = () => { if (!p.isConnected) return; if (a) $('.chrono i', p).style.width = (a.currentTime / (a.duration || 30) * 100) + '%'; requestAnimationFrame(maj); }; maj();
+    const p = plein(`<div class="haute"><h2>${h(titre)}</h2><button class="quitter" data-q>Quitter</button></div><button class="btn" data-play>Écouter</button><div class="chrono" style="background:var(--trait)"><i style="width:0"></i></div><form class="pile"><input class="champ" name="t" aria-label="Titre" placeholder="Titre" autocomplete="off" autocorrect="off" spellcheck="false" maxlength="60" enterkeyhint="send"><input class="champ" name="a" aria-label="Artiste ou groupe" placeholder="Artiste ou groupe" autocomplete="off" autocorrect="off" spellcheck="false" maxlength="60" enterkeyhint="send"><button class="btn vert">Valider</button></form><p data-m>${h(aide || '')}</p>${paliers ? '<button class="quitter" data-ab>Donner sa langue au chat</button>' : ''}`);
+    extrait(ref).catch(() => { }); let a = null, fini = false, essai = 0; const f = $('form', p), M = $('[data-m]', p), B = $('[data-play]', p);
+    const max = () => paliers ? paliers[Math.min(essai, paliers.length - 1)] : 30;
+    const dire = (x, c = '') => { M.textContent = x; M.className = c; };
+    const etiq = () => { B.textContent = `${a ? 'Réécouter' : 'Écouter'}${paliers ? ` les ${max()} premières secondes` : ' l’extrait'}`; }; etiq();
+    const trouve = k => { f[k].disabled = true; f[k].classList.add('trouve'); };
+    if (deja?.t) trouve('t'); if (deja?.a) trouve('a');
+    const maj = () => { if (!p.isConnected) return; if (a) { $('.chrono i', p).style.width = Math.min(100, a.currentTime / 30 * 100) + '%'; if (!fini && a.currentTime >= max() && !a.paused) a.pause(); } requestAnimationFrame(maj); }; maj();
     const sortir = r => { couper(); p.remove(); fin(r); };
     $('[data-q]', p).onclick = () => sortir(null);
-    $('[data-play]', p).onclick = async () => { const b = $('[data-play]', p); b.textContent = 'Chargement…'; try { a = await jouer(ref); b.textContent = 'Réécouter'; } catch { b.textContent = 'Réessayer'; $('[data-m]', p).textContent = 'L’extrait ne se charge pas. Vérifiez le réseau, ou quittez : la mission n’est pas perdue.'; } };
-    $('.choix', p).onclick = async e => {
-      const b = e.target.closest('[data-i]'); if (!b || fini) return; fini = true; b.style.opacity = .6;
-      const r = await repondre(+b.dataset.i); b.style.opacity = '';
-      if (!r || r.error) { fini = false; $('[data-m]', p).textContent = r?.error || 'Réseau capricieux, réessayez.'; $('[data-m]', p).className = 'err'; return; }
-      b.classList.add(r.ok ? 'bon' : 'mauvais');
-      if (!r.ok) for (const x of p.querySelectorAll('[data-i]')) if (x.textContent === r.right || +x.dataset.i === r.right) x.classList.add('bon');
-      setTimeout(() => sortir(r), 1700);
+    B.onclick = async () => { B.textContent = 'Chargement…'; try { a = await jouer(ref); etiq(); } catch { B.textContent = 'Réessayer'; dire('L’extrait ne se charge pas. Vérifiez le réseau, ou quittez : la mission n’est pas perdue.', 'err'); } };
+    const envoyer = async abandon => {
+      const t = f.t.disabled ? '' : f.t.value.trim(), ar = f.a.disabled ? '' : f.a.value.trim(); if (fini || (!t && !ar && !abandon)) return; const v = $('.btn', f); v.disabled = true;
+      const r = await repondre({ titre: t, artiste: ar, abandon }); v.disabled = false;
+      if (!r || r.error) return dire(r?.error || 'Réseau capricieux, réessayez.', 'err');
+      if (r.titre) trouve('t'); if (r.artiste) trouve('a');
+      if (r.ok || r.fini) { fini = true; f.t.disabled = f.a.disabled = v.disabled = true; dire(`${r.ok ? 'Bravo, c’est ça !' : 'Perdu.'} ${r.right ? 'C’était ' + r.right + '.' : ''}`, r.ok ? 'juste' : 'err'); $('[data-ab]', p)?.remove(); a?.play().catch(() => { }); setTimeout(() => sortir(r), r.ok ? 2200 : 3600); return; }
+      essai++; etiq(); for (const k of ['t', 'a']) if (!f[k].disabled) { f[k].value = ''; f[k].classList.remove('secoue'); void f[k].offsetWidth; f[k].classList.add('secoue'); }
+      dire(`${r.titre ? 'Titre trouvé. Il manque l’artiste.' : r.artiste ? 'Artiste trouvé. Il manque le titre.' : 'Ni l’un ni l’autre.'} Encore ${r.reste} essai${r.reste > 1 ? 's' : ''}${paliers ? `, et ${max()} secondes d’écoute` : ''}.`, 'err');
     };
+    f.onsubmit = e => { e.preventDefault(); envoyer(false); }; const ab = $('[data-ab]', p); if (ab) ab.onclick = () => envoyer(true);
   });
 }

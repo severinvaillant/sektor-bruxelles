@@ -3,8 +3,10 @@
 import { writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { LIEUX, DEVISES } from '../data/lieux.mjs';
-import { DEFIS, ECLAIRS } from '../data/defis.mjs';
-import { MUSIQUE, SONO } from '../data/musique.mjs';
+import { DEFIS, ECLAIRS, GAGES } from '../data/defis.mjs';
+import { MUSIQUE, SONO, ALIAS } from '../data/musique.mjs';
+import { PLUS, FACE } from '../data/approfondir.mjs';
+const arr = a => `array[${(a || []).map(x => q(x)).join(',')}]::text[]`;
 const require = createRequire(process.env.NODE_LIB || '/home/claude/sektor/');
 const { Delaunay } = await import(require.resolve('d3-delaunay'));
 const q = s => "'" + String(s).replace(/'/g, "''") + "'";
@@ -13,7 +15,7 @@ let sql = '-- Fichier généré par outils/construire.mjs\n';
 sql += 'insert into sk.sectors(id,ord,name,short,lat,lng,inner_zone,hq_idx) values\n' + LIEUX.map((l, i) =>
   `(${q(l.id)},${i},${q(l.nom)},${q(l.court)},${l.lat},${l.lng},${l.zone === 'coeur'},${l.qg ?? 'null'})`).join(',\n') +
   '\non conflict(id) do update set ord=excluded.ord,name=excluded.name,short=excluded.short,lat=excluded.lat,lng=excluded.lng,inner_zone=excluded.inner_zone,hq_idx=excluded.hq_idx;\n';
-sql += 'insert into sk.quiz(sector,n,q,choices,answer) values\n' + LIEUX.flatMap(l => l.quiz.map((z, i) =>
+sql += 'insert into sk.quiz(sector,n,q,choices,answer) values\n' + LIEUX.flatMap(l => PLUS[l.id].quiz.map((z, i) =>
   `(${q(l.id)},${i},${q(z.q)},${q(JSON.stringify(z.c))},0)`)).join(',\n') +
   '\non conflict(sector,n) do update set q=excluded.q,choices=excluded.choices,answer=excluded.answer;\n';
 const RIDDLES = [
@@ -31,7 +33,9 @@ const RIDDLES = [
   ["Au XVIe siècle, on ne se battait plus dans la tour Noire. On y faisait quoi ?", ['boi', 'taverne', 'bier', 'verre', 'boire', 'picol']],
 ];
 sql += 'truncate sk.riddles restart identity;\ninsert into sk.riddles(q,a) values\n' + RIDDLES.map(([a, b]) => `(${q(a)},array[${b.map(q).join(',')}])`).join(',\n') + ';\n';
-sql += 'insert into sk.songs(ref,artist,title,year,fr) values\n' + MUSIQUE.map(m => `(${m[0]},${q(m[1])},${q(m[2])},${m[3]},${m[4]})`).join(',\n') + '\non conflict(ref) do update set artist=excluded.artist,title=excluded.title,year=excluded.year,fr=excluded.fr;\n';
+sql += 'insert into sk.songs(ref,artist,title,year,fr,at,aa) values\n' + MUSIQUE.map(m => `(${m[0]},${q(m[1])},${q(m[2])},${m[3]},${m[4]},${arr(ALIAS[m[0]]?.[0])},${arr(ALIAS[m[0]]?.[1])})`).join(',\n') + '\non conflict(ref) do update set artist=excluded.artist,title=excluded.title,year=excluded.year,fr=excluded.fr,at=excluded.at,aa=excluded.aa;\n';
+sql += 'insert into sk.faces(txt) values\n' + FACE.map(t => `(${q(t)})`).join(',\n') + '\non conflict(txt) do nothing;\n';
+sql += 'insert into sk.gages(media,txt) values\n' + GAGES.map(d => `(${q(d[0])},${q(d[1])})`).join(',\n') + '\non conflict(txt) do nothing;\n';
 sql += 'insert into sk.defis(media,txt) values\n' + DEFIS.map(d => `(${q(d[0])},${q(d[1])})`).join(',\n') + '\non conflict(txt) do update set media=excluded.media;\n';
 writeFileSync(new URL('../site/extras.js', import.meta.url), '// Fichier généré par outils/construire.mjs\nexport const ECLAIRS=' + JSON.stringify(ECLAIRS) + ';\nexport const SONO=' + JSON.stringify(SONO) + ';\n');
 writeFileSync(new URL('../supabase/03_donnees.sql', import.meta.url), sql);
@@ -58,6 +62,6 @@ const pts = LIEUX.map(l => X([l.lng, l.lat])), C = CONTOUR.map(X);
 const vor = Delaunay.from(pts).voronoi([4.32 * K * 1e4, 50.82e4, 4.39 * K * 1e4, 50.87e4]);
 const cells = {};
 LIEUX.forEach((l, i) => { const cell = vor.cellPolygon(i).slice(0, -1).map(p => [...p]); const r = clip(C, cell).map(U); r.push(r[0]); cells[l.id] = r; });
-const pub = LIEUX.map(({ quiz, ...l }) => ({ ...l, bord: cells[l.id] }));
+const pub = LIEUX.map(({ quiz, ...l }) => ({ ...l, plus: PLUS[l.id].plus, bord: cells[l.id] }));
 writeFileSync(new URL('../site/lieux.js', import.meta.url), '// Fichier généré par outils/construire.mjs\nexport const LIEUX=' + JSON.stringify(pub) + ';\nexport const DEVISES=' + JSON.stringify(DEVISES) + ';\nexport const CONTOUR=' + JSON.stringify([...CONTOUR, CONTOUR[0]]) + ';\n');
-console.log('ok', LIEUX.length, 'secteurs,', LIEUX.flatMap(l => l.quiz).length, 'questions,', Object.values(cells).map(c => c.length).join(','));
+console.log('ok', LIEUX.length, 'secteurs,', Object.values(PLUS).flatMap(l => l.quiz).length, 'questions,', Object.values(cells).map(c => c.length).join(','));
